@@ -1,0 +1,804 @@
+package com.lifelogger.app
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.ImageDecoder
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+class MainActivity : Activity() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private val handler = Handler(Looper.getMainLooper())
+    private val lockWhilePicking = Runnable { if (!foreground && picker != null) lock() }
+    private lateinit var vault: Vault
+    private lateinit var audio: JournalAudio
+    private lateinit var updater: ReleaseUpdater
+    private lateinit var page: LinearLayout
+    private lateinit var content: LinearLayout
+    private val preferences by lazy { getSharedPreferences("journal-ui", MODE_PRIVATE) }
+    private val locale = Locale.forLanguageTag("ru-RU")
+    private val dayFormat = DateTimeFormatter.ofPattern("d MMMM", locale)
+    private val weekdayFormat = DateTimeFormatter.ofPattern("EEEE, yyyy", locale)
+    private val timeFormat = DateTimeFormatter.ofPattern("HH:mm", locale)
+    private var screen = Screen.LOCK
+    private var draft: JournalEntry? = null
+    private var returnToFeed = false
+    private var bodyInput: EditText? = null
+    private var transcriptInput: EditText? = null
+    private var recorderButton: Button? = null
+    private var statusText: TextView? = null
+    private var importing = false
+    private var busy = false
+    private var picker: Int? = null
+    private var generation = 0
+    private var foreground = false
+    private var playback: MediaPlayer? = null
+    private var playbackFile: File? = null
+    private var preview: AlertDialog? = null
+    private var secretDialog: AlertDialog? = null
+    private var lastRecording: File? = null
+    private var transcribing = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        window.navigationBarColor = PAPER
+        window.statusBarColor = PAPER
+        window.setDecorFitsSystemWindows(false)
+        File(cacheDir, "vault-playback").deleteRecursively()
+        cacheDir.listFiles { file -> file.name.startsWith("journal-recording-") }
+            ?.forEach { it.delete() }
+        vault = Vault(applicationContext)
+        audio = JournalAudio(applicationContext)
+        updater = ReleaseUpdater(this, BuildConfig.GITHUB_REPOSITORY)
+        showGate()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        foreground = true
+        handler.removeCallbacks(lockWhilePicking)
+        updater.resumePendingInstall()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        foreground = false
+        if (picker == null) lock() else handler.postDelayed(lockWhilePicking, 120_000L)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handler.removeCallbacks(lockWhilePicking)
+        stopPlayback()
+        audio.close()
+        lastRecording?.delete()
+        worker.execute { vault.lock() }
+        worker.shutdown()
+    }
+
+    @Deprecated("Back navigation for platform Views")
+    override fun onBackPressed() {
+        if (busy) return
+        when (screen) {
+            Screen.EDITOR -> confirmDiscard()
+            Screen.SETTINGS, Screen.ENTRY -> showFeed()
+            Screen.FEED -> lock()
+            Screen.LOCK -> super.onBackPressed()
+        }
+    }
+
+    private fun layout(newScreen: Screen) {
+        screen = newScreen
+        bodyInput = null
+        transcriptInput = null
+        recorderButton = null
+        statusText = null
+        page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(PAPER)
+            setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val keyboard = insets.getInsets(WindowInsets.Type.ime())
+                view.setPadding(bars.left, bars.top, bars.right, max(bars.bottom, keyboard.bottom))
+                insets
+            }
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            clipToPadding = false
+        }
+        content = column().apply { setPadding(dp(24), dp(28), dp(24), dp(28)) }
+        scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
+        page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(page)
+        page.requestApplyInsets()
+    }
+
+    private fun showGate() {
+        layout(Screen.LOCK)
+        add(text("Личный дневник", 43, INK, serif = true), 10)
+        add(text(
+            if (vault.isInitialized) "Введите PIN, чтобы открыть записи."
+            else "Записи хранятся на телефоне. Мастер-пароль понадобится для восстановления из копии.",
+            16, MUTED
+        ), 26)
+
+        val pin = field("PIN · 4–12 цифр", pin = true)
+        val initialized = vault.isInitialized
+        val master = if (initialized) null else field("Мастер-пароль · от 12 символов", secret = true)
+        val confirmation = if (initialized) null else field("Повторите мастер-пароль", secret = true)
+        add(pin, 12)
+        master?.let { add(it, 12) }
+        confirmation?.let { add(it, 18) }
+        add(button(if (initialized) "Открыть дневник" else "Создать дневник", true) {
+            val value = takeSecret(pin)
+            val password = master?.let(::takeSecret)
+            val repeated = confirmation?.let(::takeSecret)
+            if (password != null && repeated != null && !password.contentEquals(repeated)) {
+                wipe(value, password, repeated)
+                message("Мастер-пароли не совпадают.")
+                return@button
+            }
+            wipe(repeated)
+            work({
+                try {
+                    if (password == null) vault.unlock(value) else vault.setup(value, password)
+                    check(vault.isUnlocked) { "Не удалось открыть дневник." }
+                } finally { wipe(value, password) }
+            }) { afterUnlock() }
+        }, 12)
+        if (initialized) {
+            add(button("Сбросить PIN") { askForMaster(reset = true) { masterPassword, newPin ->
+                work({
+                    try {
+                        vault.resetPin(masterPassword, requireNotNull(newPin))
+                        vault.lock()
+                    }
+                    finally { wipe(masterPassword, newPin) }
+                }) { showGate(); message("PIN обновлён.") }
+            } })
+        } else {
+            add(button("Восстановить из копии") { launchPicker(RESTORE, "application/octet-stream") })
+        }
+    }
+
+    private fun afterUnlock() {
+        showFeed()
+        if (!BuildConfig.DEBUG && foreground) updater.checkForUpdates()
+    }
+
+    private fun showFeed() {
+        stopPlayback()
+        layout(Screen.FEED)
+        val titleRow = row()
+        titleRow.addView(text("Дневник", 45, INK, serif = true), LinearLayout.LayoutParams(0, -2, 1f))
+        titleRow.addView(button("Настройки") { showSettings() })
+        add(titleRow, 20)
+        add(button("+ Новая запись", true) { openEditor(JournalEntry(), fromFeed = true) }, 24)
+        work({ vault.readEntries() }) { result ->
+            if (screen != Screen.FEED) return@work
+            if (result.corruptEntryCount > 0) {
+                add(text("Повреждённые записи · ${result.corruptEntryCount}", 15, INK), 16)
+            }
+            val entries = result.entries
+            if (entries.isEmpty()) {
+                val empty = card()
+                empty.addView(text("Первая страница", 28, INK, serif = true))
+                empty.addView(text("Запишите, что хочется запомнить о сегодняшнем дне.", 16, MUTED))
+                add(empty, 12)
+                return@work
+            }
+            if (System.currentTimeMillis() - preferences.getLong("export_time", 0) > 7 * 86_400_000L) {
+                add(button("Сделать резервную копию") { showSettings() }, 20)
+            }
+            val groups = entries.sortedByDescending { it.timestamp }
+                .groupBy { Instant.ofEpochMilli(it.timestamp).atZone(ZoneId.systemDefault()).toLocalDate() }
+            for ((day, values) in groups) {
+                val header = column()
+                header.addView(text(dayName(day), 29, INK, serif = true))
+                header.addView(text(day.format(weekdayFormat).replaceFirstChar { it.uppercase(locale) }, 14, MUTED))
+                add(header, 10)
+                for (entry in values) {
+                    val tile = card()
+                    tile.addView(text(time(entry), 13, GREEN))
+                    val excerpt = text(entry.text.ifBlank { entry.transcript.ifBlank { attachmentSummary(entry) } },
+                        18, INK)
+                    excerpt.maxLines = 5
+                    excerpt.ellipsize = android.text.TextUtils.TruncateAt.END
+                    tile.addView(excerpt)
+                    if (entry.attachments.isNotEmpty() && (entry.text.isNotBlank() || entry.transcript.isNotBlank())) {
+                        tile.addView(text(attachmentSummary(entry), 13, MUTED))
+                    }
+                    tile.isClickable = true
+                    tile.isFocusable = true
+                    tile.setOnClickListener { if (!busy) showEntry(entry) }
+                    add(tile, 12)
+                }
+                add(View(this).apply { minimumHeight = dp(12) })
+            }
+        }
+    }
+
+    private fun showEntry(entry: JournalEntry) {
+        stopPlayback()
+        layout(Screen.ENTRY)
+        add(button("‹ Лента") { showFeed() }, 12)
+        val date = Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
+        add(text(dayName(date), 42, INK, serif = true), 4)
+        add(text(time(entry), 14, MUTED), 18)
+        if (entry.text.isNotBlank()) add(text(entry.text, 20, INK, serif = true).apply {
+            setTextIsSelectable(true)
+        }, 20)
+        if (entry.transcript.isNotBlank()) {
+            add(text("Расшифровка", 15, GREEN), 6)
+            add(text(entry.transcript, 16, INK).apply { setTextIsSelectable(true) }, 18)
+        }
+        entry.attachments.forEach { attachment ->
+            add(button(attachment.name) { showAttachment(attachment) }, 8)
+        }
+        add(button("Редактировать", true) { openEditor(entry, fromFeed = false) }, 8)
+        add(button("Удалить запись") {
+            AlertDialog.Builder(this).setTitle("Удалить запись?")
+                .setMessage("Запись останется в ранее сохранённых резервных копиях.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Удалить") { _, _ ->
+                    work({ vault.deleteEntry(entry.id) }) { showFeed() }
+                }.show()
+        })
+    }
+
+    private fun openEditor(entry: JournalEntry, fromFeed: Boolean) {
+        draft = entry
+        returnToFeed = fromFeed
+        renderEditor()
+    }
+
+    private fun renderEditor() {
+        val entry = draft ?: return
+        layout(Screen.EDITOR)
+        add(button("‹ Назад") { confirmDiscard() }, 10)
+        add(text(if (returnToFeed) "Новая запись" else "Редактирование", 37, INK, serif = true), 16)
+        bodyInput = field("Что хочется запомнить?", multiline = true).apply { setText(entry.text) }
+        add(requireNotNull(bodyInput), 12)
+        val tools = row()
+        tools.addView(button("+ Фото") {
+            captureDraft()
+            launchPicker(IMAGE, "image/*")
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        recorderButton = button(if (audio.isRecording) "■ Стоп" else "● Запись") { toggleRecording() }
+        tools.addView(recorderButton, LinearLayout.LayoutParams(0, -2, 1f))
+        add(tools, 8)
+        add(button("+ Аудиофайл") {
+            captureDraft()
+            launchPicker(AUDIO, "audio/*")
+        }, 8)
+        for (attachment in entry.attachments) {
+            val item = row()
+            item.addView(text(attachment.name, 15, INK), LinearLayout.LayoutParams(0, -2, 1f))
+            item.addView(button("Убрать") {
+                if (audio.isRecording || importing) return@button
+                val current = captureDraft() ?: return@button
+                draft = current.copy(attachments = current.attachments.filterNot { it.id == attachment.id })
+                renderEditor()
+            })
+            add(item, 6)
+        }
+        transcriptInput = field("Расшифровка аудио", multiline = true).apply {
+            minLines = 2
+            setText(entry.transcript)
+        }
+        add(requireNotNull(transcriptInput), 10)
+        statusText = text("", 14, MUTED)
+        add(requireNotNull(statusText), 8)
+        add(button("Сохранить запись", true) {
+            if (audio.isRecording || importing) {
+                message("Дождитесь сохранения аудио.")
+                return@button
+            }
+            val updated = captureDraft() ?: return@button
+            if (updated.text.isBlank() && updated.transcript.isBlank() && updated.attachments.isEmpty()) {
+                message("Добавьте текст, фото или аудио.")
+                return@button
+            }
+            if (transcribing) {
+                AlertDialog.Builder(this).setTitle("Расшифровка ещё идёт")
+                    .setMessage("Можно дождаться результата или сохранить аудио сейчас.")
+                    .setNegativeButton("Подождать", null)
+                    .setPositiveButton("Сохранить сейчас") { _, _ ->
+                        audio.cancelTranscription()
+                        transcribing = false
+                        saveDraft(updated)
+                    }.show()
+                return@button
+            }
+            saveDraft(updated)
+        })
+    }
+
+    private fun saveDraft(updated: JournalEntry) {
+        work({ vault.saveEntry(updated) }) {
+            draft = null
+            if (returnToFeed) showFeed() else showEntry(updated)
+        }
+    }
+
+    private fun captureDraft(): JournalEntry? {
+        val entry = draft ?: return null
+        return entry.copy(
+            text = bodyInput?.text?.toString() ?: entry.text,
+            transcript = transcriptInput?.text?.toString() ?: entry.transcript
+        ).also { draft = it }
+    }
+
+    private fun confirmDiscard() {
+        if (busy || importing) return
+        AlertDialog.Builder(this).setTitle("Закрыть редактор?")
+            .setMessage("Несохранённые изменения будут потеряны.")
+            .setNegativeButton("Продолжить", null)
+            .setPositiveButton("Закрыть") { _, _ ->
+                audio.close()
+                audio = JournalAudio(applicationContext)
+                transcribing = false
+                lastRecording?.delete()
+                lastRecording = null
+                draft = null
+                showFeed()
+            }.show()
+    }
+
+    private fun toggleRecording() {
+        if (busy || importing) return
+        if (transcribing) {
+            message("Дождитесь окончания распознавания.")
+            return
+        }
+        if (!audio.isRecording) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
+                return
+            }
+            startRecording()
+            return
+        }
+        val expected = generation
+        importing = true
+        recorderButton?.text = "Сохраняем…"
+        audio.stopRecording { result ->
+            if (generation != expected || screen != Screen.EDITOR) {
+                result.getOrNull()?.delete()
+                return@stopRecording
+            }
+            val file = result.getOrElse {
+                importing = false
+                recorderButton?.text = "● Запись"
+                message(it.message ?: "Не удалось сохранить аудио.")
+                return@stopRecording
+            }
+            importMedia(file, null, "Голосовая запись.wav", "audio/wav", transcribe = true)
+        }
+    }
+
+    private fun startRecording() {
+        runCatching { audio.startRecording() }
+            .onSuccess {
+                lastRecording = it
+                recorderButton?.text = "■ Стоп"
+                statusText?.text = "Идёт запись"
+            }
+            .onFailure { message(it.message ?: "Микрофон недоступен.") }
+    }
+
+    @Deprecated("Platform permission callback")
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (code == MICROPHONE && screen == Screen.EDITOR && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            startRecording()
+        }
+    }
+
+    private fun importMedia(file: File?, uri: Uri?, name: String, mime: String, transcribe: Boolean = false) {
+        importing = true
+        work({
+            val source = if (file != null) file.inputStream() else input(requireNotNull(uri))
+            source.use { vault.addAttachment(it, name, mime) }
+        }, onFailure = {
+            importing = false
+            recorderButton?.text = "● Запись"
+            file?.delete()
+        }) { attachment ->
+            val current = captureDraft() ?: run { file?.delete(); return@work }
+            draft = current.copy(attachments = current.attachments + attachment)
+            renderEditor()
+            if (transcribe && file != null && audio.supportsTranscription) {
+                importing = false
+                transcribing = true
+                statusText?.text = "Распознаём речь на устройстве…"
+                val expected = generation
+                audio.transcribe(file) { result ->
+                    file.delete()
+                    if (generation == expected && screen == Screen.EDITOR && draft?.id == current.id) {
+                        transcribing = false
+                        result.onSuccess { recognized ->
+                            val field = transcriptInput ?: return@onSuccess
+                            field.append(if (field.text.isEmpty()) recognized else "\n\n$recognized")
+                            statusText?.text = "Расшифровка готова"
+                        }.onFailure { statusText?.text = it.message ?: "Можно ввести расшифровку вручную." }
+                    }
+                }
+            } else {
+                file?.delete()
+                importing = false
+                if (transcribe) statusText?.text = "Локальное распознавание недоступно. Можно ввести текст вручную."
+            }
+        }
+    }
+
+    private fun showAttachment(attachment: Attachment) {
+        stopPlayback()
+        work({ vault.attachmentToCache(attachment) }) { file ->
+            if (attachment.mimeType.startsWith("image/")) {
+                try {
+                    val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                        val longest = max(info.size.width, info.size.height)
+                        decoder.setTargetSampleSize((longest / 1600).coerceAtLeast(1))
+                    }
+                    val image = ImageView(this).apply {
+                        adjustViewBounds = true
+                        contentDescription = attachment.name
+                        setImageBitmap(bitmap)
+                    }
+                    preview = AlertDialog.Builder(this).setTitle(attachment.name).setView(image)
+                        .setPositiveButton("Закрыть", null).show()
+                    preview?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } catch (_: Exception) {
+                    message("Не удалось открыть изображение.")
+                } finally { file.delete() }
+            } else {
+                try {
+                    playbackFile = file
+                    val player = MediaPlayer().apply { setDataSource(file.path) }
+                    playback = player
+                    val dialog = AlertDialog.Builder(this).setTitle(attachment.name)
+                        .setMessage("Подготовка аудио…").setPositiveButton("Закрыть", null).show()
+                    preview = dialog
+                    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    dialog.setOnDismissListener { stopPlayback() }
+                    player.setOnPreparedListener {
+                        dialog.setMessage("Воспроизведение")
+                        it.start()
+                    }
+                    player.setOnCompletionListener { dialog.setMessage("Воспроизведение завершено") }
+                    player.setOnErrorListener { _, _, _ ->
+                        dialog.setMessage("Не удалось воспроизвести аудио.")
+                        true
+                    }
+                    player.prepareAsync()
+                } catch (_: Exception) {
+                    stopPlayback()
+                    message("Не удалось открыть аудио.")
+                }
+            }
+        }
+    }
+
+    private fun stopPlayback() {
+        val dialog = preview
+        preview = null
+        dialog?.setOnDismissListener(null)
+        dialog?.dismiss()
+        playback?.release()
+        playback = null
+        playbackFile?.delete()
+        playbackFile = null
+    }
+
+    private fun showSettings() {
+        layout(Screen.SETTINGS)
+        add(button("‹ Лента") { showFeed() }, 10)
+        add(text("Настройки", 41, INK, serif = true), 24)
+        val backups = card()
+        backups.addView(text("Резервная копия", 26, INK, serif = true))
+        val last = preferences.getLong("export_time", 0)
+        backups.addView(text(
+            if (last == 0L) "Копия ещё не сохранена."
+            else "Последняя копия · ${dayName(Instant.ofEpochMilli(last).atZone(ZoneId.systemDefault()).toLocalDate())}",
+            15, MUTED
+        ))
+        backups.addView(text(
+            "Сохраните файл в Google Drive, если он доступен в списке, или скопируйте его с телефона.",
+            15, MUTED
+        ))
+        backups.addView(button("Экспортировать копию", true) { launchPicker(EXPORT, "application/octet-stream") })
+        add(backups, 12)
+        add(button("Проверить обновления") { updater.checkForUpdates(manual = true) }, 12)
+        add(button("Заблокировать") { lock() }, 12)
+        add(text("Версия ${BuildConfig.VERSION_NAME}", 14, MUTED))
+    }
+
+    private fun launchPicker(code: Int, mime: String) {
+        if (busy || importing || audio.isRecording) return
+        val action = if (code == EXPORT) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT
+        val request = Intent(action).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (code == RESTORE) "*/*" else mime
+            if (code == EXPORT) {
+                val stamp = java.time.LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmmss"))
+                putExtra(Intent.EXTRA_TITLE, "Дневник_$stamp.lifelog")
+            }
+        }
+        try {
+            picker = code
+            startActivityForResult(request, code)
+        } catch (_: Exception) {
+            picker = null
+            message("Системный выбор файлов недоступен.")
+        }
+    }
+
+    @Deprecated("Storage Access Framework result")
+    override fun onActivityResult(code: Int, result: Int, data: Intent?) {
+        super.onActivityResult(code, result, data)
+        if (picker != code) return
+        picker = null
+        val uri = data?.data ?: return
+        if (result != RESULT_OK) return
+        when (code) {
+            EXPORT -> if (screen == Screen.SETTINGS) askForMaster { password, _ ->
+                work({
+                    try {
+                        requireNotNull(contentResolver.openOutputStream(uri, "wt")) {
+                            "Не удалось открыть файл копии."
+                        }.use { vault.exportBackup(it, password) }
+                    } catch (error: Exception) {
+                        runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+                        throw error
+                    } finally { wipe(password) }
+                }) {
+                    preferences.edit().putLong("export_time", System.currentTimeMillis()).apply()
+                    showSettings()
+                    message("Копия сохранена.")
+                }
+            }
+            RESTORE -> if (screen == Screen.LOCK && !vault.isInitialized) {
+                askForMaster(restore = true) { password, pin ->
+                    work({
+                        try { input(uri).use { vault.restoreBackup(it, password, requireNotNull(pin)) } }
+                        finally { wipe(password, pin) }
+                    }) {
+                        if (vault.isUnlocked) afterUnlock() else showGate()
+                        message("Дневник восстановлен.")
+                    }
+                }
+            }
+            IMAGE, AUDIO -> if (screen == Screen.EDITOR) {
+                val group = if (code == IMAGE) "image/" else "audio/"
+                val mime = contentResolver.getType(uri)?.takeIf { it.startsWith(group) } ?: "$group*"
+                val fallback = if (code == IMAGE) "Изображение" else "Аудио"
+                val name = runCatching {
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
+                }.getOrNull()?.take(160)?.ifBlank { fallback } ?: fallback
+                importMedia(null, uri, name, mime)
+            }
+        }
+    }
+
+    private fun input(uri: Uri) = requireNotNull(contentResolver.openInputStream(uri)) {
+        "Не удалось открыть файл."
+    }
+
+    private fun askForMaster(reset: Boolean = false, restore: Boolean = false, action: (CharArray, CharArray?) -> Unit) {
+        val fields = column().apply { setPadding(dp(20), 0, dp(20), 0) }
+        val password = field("Мастер-пароль", secret = true)
+        val pin = if (reset || restore) field("Новый PIN · 4–12 цифр", pin = true) else null
+        fields.addView(password)
+        pin?.let(fields::addView)
+        val title = when {
+            reset -> "Сброс PIN"
+            restore -> "Восстановление дневника"
+            else -> "Экспорт дневника"
+        }
+        secretDialog = AlertDialog.Builder(this).setTitle(title).setView(fields)
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Продолжить") { _, _ -> action(takeSecret(password), pin?.let(::takeSecret)) }
+            .show().also {
+                it.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                it.setOnDismissListener { password.text.clear(); pin?.text?.clear(); secretDialog = null }
+            }
+    }
+
+    private fun lock() {
+        if (screen == Screen.LOCK && !busy) {
+            secretDialog?.dismiss()
+            picker = null
+            page.clearFocus()
+            showGate()
+            return
+        }
+        generation++
+        picker = null
+        busy = false
+        importing = false
+        secretDialog?.dismiss()
+        stopPlayback()
+        audio.close()
+        audio = JournalAudio(applicationContext)
+        transcribing = false
+        lastRecording?.delete()
+        lastRecording = null
+        draft = null
+        worker.execute { vault.lock() }
+        showGate()
+    }
+
+    private fun <T> work(block: () -> T, onFailure: () -> Unit = {}, completed: (T) -> Unit) {
+        if (busy) return
+        busy = true
+        val expected = generation
+        worker.execute {
+            val result = runCatching(block)
+            runOnUiThread {
+                if (expected != generation || isDestroyed) return@runOnUiThread
+                busy = false
+                result.fold(completed) {
+                    onFailure()
+                    message(it.message?.take(180) ?: "Не удалось выполнить операцию.")
+                }
+            }
+        }
+    }
+
+    private fun attachmentSummary(entry: JournalEntry): String {
+        val photos = entry.attachments.count { it.mimeType.startsWith("image/") }
+        val audios = entry.attachments.size - photos
+        return listOfNotNull("Фото · $photos".takeIf { photos > 0 },
+            "Аудио · $audios".takeIf { audios > 0 }).joinToString("   ")
+    }
+
+    private fun dayName(day: LocalDate): String {
+        val today = LocalDate.now()
+        return when (day) {
+            today -> "Сегодня"
+            today.minusDays(1) -> "Вчера"
+            else -> day.format(dayFormat)
+        }
+    }
+
+    private fun time(entry: JournalEntry) =
+        Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).format(timeFormat)
+
+    private fun card() = column().apply {
+        background = rounded(CARD, 20)
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
+        dividerDrawable = GradientDrawable().apply { setSize(1, dp(6)); setColor(Color.TRANSPARENT) }
+    }
+
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+
+    private fun add(view: View, after: Int = 0) {
+        content.addView(view, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(after) })
+    }
+
+    private fun text(value: String, size: Int, color: Int, serif: Boolean = false) = TextView(this).apply {
+        text = value
+        textSize = size.toFloat()
+        setTextColor(color)
+        if (serif) typeface = Typeface.create("serif", Typeface.NORMAL)
+        setLineSpacing(dp(2).toFloat(), 1f)
+    }
+
+    private fun button(label: String, primary: Boolean = false, click: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 15f
+        minHeight = dp(48)
+        minimumHeight = dp(48)
+        setTextColor(if (primary) Color.WHITE else GREEN)
+        background = android.graphics.drawable.RippleDrawable(
+            ColorStateList.valueOf(0x282E5644),
+            rounded(if (primary) GREEN else SOFT, 16),
+            null
+        )
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+        setOnClickListener { if (!busy) click() }
+    }
+
+    private fun field(hintText: String, pin: Boolean = false, secret: Boolean = false, multiline: Boolean = false) =
+        EditText(this).apply {
+            hint = hintText
+            setTextColor(INK)
+            setHintTextColor(MUTED)
+            textSize = 16f
+            background = rounded(CARD, 16)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minHeight = dp(48)
+            inputType = when {
+                pin -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                secret -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                multiline -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                else -> InputType.TYPE_CLASS_TEXT
+            }
+            if (pin || secret) {
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            }
+            if (multiline) {
+                minLines = 5
+                gravity = Gravity.TOP or Gravity.START
+                imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            }
+        }
+
+    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+
+    private fun takeSecret(field: EditText): CharArray {
+        val value = field.text
+        return CharArray(value.length) { value[it] }.also { value.clear() }
+    }
+
+    private fun wipe(vararg values: CharArray?) = values.forEach { it?.fill('\u0000') }
+
+    private fun message(value: String) {
+        Toast.makeText(this, value, Toast.LENGTH_LONG).show()
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
+
+    private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS }
+
+    private companion object {
+        const val EXPORT = 10
+        const val RESTORE = 11
+        const val IMAGE = 12
+        const val AUDIO = 13
+        const val MICROPHONE = 14
+        val PAPER = Color.rgb(245, 241, 232)
+        val CARD = Color.rgb(255, 252, 246)
+        val SOFT = Color.rgb(231, 234, 224)
+        val GREEN = Color.rgb(46, 86, 68)
+        val INK = Color.rgb(32, 45, 37)
+        val MUTED = Color.rgb(83, 96, 87)
+    }
+}

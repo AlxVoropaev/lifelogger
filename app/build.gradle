@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application' version '8.11.1'
+    id 'org.jetbrains.kotlin.android' version '2.2.0'
+}
+
+def releaseKeystore = providers.environmentVariable('LIFELOGGER_KEYSTORE').orNull
+
+android {
+    namespace 'com.lifelogger.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.lifelogger.app'
+        testInstrumentationRunner 'com.lifelogger.app.VaultSmokeTest'
+        minSdk 31
+        targetSdk 35
+        versionCode providers.gradleProperty('versionCode').getOrElse('1000').toInteger()
+        versionName providers.gradleProperty('versionName').getOrElse('0.1.0')
+        buildConfigField 'String', 'GITHUB_REPOSITORY', '"AlxVoropaev/lifelogger"'
+    }
+
+    signingConfigs {
+        if (releaseKeystore) {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword providers.environmentVariable('LIFELOGGER_STORE_PASSWORD').get()
+                keyAlias providers.environmentVariable('LIFELOGGER_KEY_ALIAS').get()
+                keyPassword providers.environmentVariable('LIFELOGGER_KEY_PASSWORD').get()
+            }
+        }
+    }
+
+    buildTypes {
+        debug { applicationIdSuffix '.debug' }
+        release {
+            if (releaseKeystore) signingConfig signingConfigs.release
+        }
+    }
+
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+kotlin { jvmToolchain(17) }
