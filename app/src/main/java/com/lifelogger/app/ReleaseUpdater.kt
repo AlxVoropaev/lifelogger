@@ -130,7 +130,7 @@ class ReleaseUpdater(
         message("Скачиваем обновление…")
         worker.execute {
             val directory = File(activity.cacheDir, "updates").apply { mkdirs() }
-            val temporary = File(directory, "download.part")
+            val temporary = File(directory, "download.part.apk")
             try {
                 val connection = connect(release.url)
                 val hash = MessageDigest.getInstance("SHA-256")

@@ -45,7 +45,6 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ github.ref_name }}
-      LIFELOGGER_KEYSTORE: ${{ runner.temp }}/lifelogger-release.jks
       LIFELOGGER_STORE_PASSWORD: ${{ secrets.LIFELOGGER_STORE_PASSWORD }}
       LIFELOGGER_KEY_ALIAS: ${{ secrets.LIFELOGGER_KEY_ALIAS }}
       LIFELOGGER_KEY_PASSWORD: ${{ secrets.LIFELOGGER_KEY_PASSWORD }}
@@ -84,7 +83,9 @@ jobs:
           test -n "$LIFELOGGER_KEY_ALIAS" || { echo 'Missing LIFELOGGER_KEY_ALIAS secret'; exit 1; }
           test -n "$LIFELOGGER_KEY_PASSWORD" || { echo 'Missing LIFELOGGER_KEY_PASSWORD secret'; exit 1; }
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$LIFELOGGER_KEYSTORE"
+          keystore="$RUNNER_TEMP/lifelogger-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          printf 'LIFELOGGER_KEYSTORE=%s\n' "$keystore" >> "$GITHUB_ENV"
       - name: Build signed release
         run: ./gradlew --no-daemon :app:assembleRelease -PversionCode="$RELEASE_VERSION_CODE" -PversionName="$RELEASE_VERSION_NAME"
       - name: Verify and package APK
@@ -110,4 +111,4 @@ jobs:
           gh release edit "$RELEASE_TAG" --draft=false --latest
       - name: Remove signing key
         if: always()
-        run: rm -f "$LIFELOGGER_KEYSTORE"
+        run: rm -f "$RUNNER_TEMP/lifelogger-release.jks"
