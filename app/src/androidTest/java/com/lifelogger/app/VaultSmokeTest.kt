@@ -199,8 +199,10 @@ class VaultSmokeTest : Instrumentation() {
             val intactId = UUID.randomUUID()
             AudioInbox.stage(watchContext, damagedId, recordingTime, mp3.size.toLong(), mp3.inputStream())
             AudioInbox.stage(watchContext, intactId, recordingTime, mp3.size.toLong(), mp3.inputStream())
+            check(AudioInbox.pendingCount(watchContext) == 2)
             File(pending.parentFile, "$damagedId.pending").writeBytes(byteArrayOf(0))
             check(AudioInbox.drain(watchContext, watchVault, autoTranscribe = true) == AudioInbox.DrainResult(1, 1))
+            check(AudioInbox.pendingCount(watchContext) == 1)
             check(watchVault.entries().single().id == intactId.toString())
             val watchJob = checkNotNull(AudioInbox.nextTranscription(watchContext, null))
             check(watchJob == AudioInbox.Transcription(AudioInbox.Source.WATCH, intactId.toString()))
@@ -209,6 +211,7 @@ class VaultSmokeTest : Instrumentation() {
             AudioInbox.stage(
                 watchContext, widgetId, recordingTime, mp3.size.toLong(), mp3.inputStream(), AudioInbox.Source.WIDGET
             )
+            check(AudioInbox.pendingCount(watchContext) == 2)
             watchVault.unlockWithMaster(master)
             check(AudioInbox.drain(watchContext, watchVault, autoTranscribe = true) == AudioInbox.DrainResult(1, 1))
             val widgetEntry = checkNotNull(watchVault.readEntry(widgetId.toString()))

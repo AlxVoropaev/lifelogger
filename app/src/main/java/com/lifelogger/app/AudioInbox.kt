@@ -96,6 +96,15 @@ object AudioInbox {
         notifyListeners()
     }
 
+    internal fun pendingCount(context: Context): Int =
+        Source.entries.sumOf { source ->
+            pendingIds(File(context.noBackupFilesDir, source.directory)).size
+        }
+
+    private fun pendingIds(directory: File): List<String> = directory.listFiles().orEmpty()
+        .filter { it.name.endsWith(".pending") || it.name.endsWith(".pending.bak") }
+        .map { it.name.removeSuffix(".bak").removeSuffix(".pending") }.distinct()
+
     /** Run on the diary's worker while unlocked. A broken recording does not hide other ones. */
     @Synchronized
     fun drain(context: Context, vault: Vault, autoTranscribe: Boolean = false): DrainResult {
@@ -107,10 +116,7 @@ object AudioInbox {
         val root = root(context, source)
         var imported = 0
         var failed = 0
-        val ids = root.listFiles().orEmpty()
-            .filter { it.name.endsWith(".pending") || it.name.endsWith(".pending.bak") }
-            .map { it.name.removeSuffix(".bak").removeSuffix(".pending") }.distinct()
-        for (name in ids) {
+        for (name in pendingIds(root)) {
             try {
                 val id = UUID.fromString(name)
                 require(id.toString() == name)

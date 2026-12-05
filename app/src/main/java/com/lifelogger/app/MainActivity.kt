@@ -132,6 +132,7 @@ class MainActivity : Activity() {
     private var resumeDeviceAuth: (() -> Unit)? = null
     private var transcribing = false
     private var audioInboxPending = false
+    private var audioQueueCount: TextView? = null
     private var inboxTranscriptionPending = false
     private var inboxUpload: AudioInbox.Transcription? = null
     private var inboxTranscript: InboxTranscript? = null
@@ -139,6 +140,7 @@ class MainActivity : Activity() {
     private val inboxAudio by lazy { JournalAudio(applicationContext) }
     private val audioInboxListener: () -> Unit = {
         audioInboxPending = true
+        refreshAudioQueueCount()
         drainAudioInbox()
     }
 
@@ -250,6 +252,7 @@ class MainActivity : Activity() {
         transcriptInput = null
         recorderButton = null
         recordTimer = null
+        audioQueueCount = null
         handler.removeCallbacks(recordingTick)
         statusText = null
         page = LinearLayout(this).apply {
@@ -283,6 +286,7 @@ class MainActivity : Activity() {
         if (vault.isInitialized) {
             add(label("LIFELOGGER"), 6)
             add(display("Личный дневник", 32), 12)
+            addAudioQueueCount()
             val actions = column()
             if (needsPinMigration) {
                 add(text("Для перехода на вход через Android один раз введите прежний PIN дневника или мастер-пароль.", 16, mutedColor), 26)
@@ -306,6 +310,7 @@ class MainActivity : Activity() {
 
         add(label("ПЕРВЫЙ ЗАПУСК"), 6)
         add(display("Создать дневник", 32), 12)
+        addAudioQueueCount()
         add(text("Мастер-пароль нужен для восстановления входа и открытия резервных копий. Для обычного входа используйте блокировку Android.", 16, mutedColor), 16)
         val master = field("", secret = true)
         val confirmation = field("", secret = true)
@@ -459,6 +464,28 @@ class MainActivity : Activity() {
             draftSaveError?.let(::message)
             draftSaveError = null
             if (!BuildConfig.DEBUG && foreground) updater.checkForUpdates()
+        }
+    }
+
+    private fun addAudioQueueCount() {
+        val countView = text("", 16, textColor).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        audioQueueCount = countView
+        add(countView, 8)
+        refreshAudioQueueCount()
+    }
+
+    private fun refreshAudioQueueCount() {
+        val countView = audioQueueCount ?: return
+        worker.execute {
+            val count = AudioInbox.pendingCount(applicationContext)
+            runOnUiThread {
+                if (!isDestroyed && audioQueueCount === countView && countView.text.toString() != count.toString()) {
+                    countView.contentDescription = "Аудиозаписей в очереди: $count"
+                    countView.text = count.toString()
+                }
+            }
         }
     }
 
