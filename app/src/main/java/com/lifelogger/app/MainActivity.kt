@@ -68,6 +68,11 @@ import javax.crypto.Cipher
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+internal fun feedExcerpt(value: String): String {
+    if (value.codePointCount(0, value.length) <= 1000) return value
+    return value.substring(0, value.offsetByCodePoints(0, 1000)) + "…"
+}
+
 class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val lockWhilePicking = Runnable { if (!foreground && picker != null) lock() }
@@ -1096,7 +1101,7 @@ class MainActivity : Activity() {
     }
 
     private fun audioCard(attachment: Attachment): View {
-        val status = text("Аудиозапись", 13, mutedColor)
+        val status = text("", 13, mutedColor).apply { visibility = View.GONE }
         lateinit var control: ImageButton
         control = iconButton(R.drawable.ic_journal_play, "Воспроизвести ${attachment.name}") {
             if (!audio.isRecording && !importing) togglePlayback(attachment, control, status)
@@ -1154,17 +1159,17 @@ class MainActivity : Activity() {
             val play = !current.isPlaying
             if (play) current.start() else current.pause()
             stylePlaybackButton(control, play, attachment.name)
-            status.text = if (play) "Воспроизведение" else "Пауза"
+            playbackFeedback(status, if (play) "Воспроизведение" else "Пауза")
             return
         }
 
         stopPlayback()
         playbackButton = control
         playbackStatus = status
-        status.text = "Открываем аудио…"
+        playbackFeedback(status, "Открываем аудио…")
         work({ vault.attachmentSource(attachment) }, onFailure = {
             stopPlayback()
-            status.text = "Не удалось открыть аудио"
+            playbackFeedback(status, "Не удалось открыть аудио")
         }, onStale = { it.close() }) { source ->
             playbackSource = source
             runCatching {
@@ -1176,26 +1181,25 @@ class MainActivity : Activity() {
                     playbackReady = true
                     it.start()
                     stylePlaybackButton(control, true, attachment.name)
-                    status.text = "Воспроизведение"
+                    playbackFeedback(status, "Воспроизведение")
                 }
                 player.setOnCompletionListener {
                     if (playback === it) {
                         stylePlaybackButton(control, false, attachment.name)
-                        val seconds = it.duration / 1000
-                        status.text = String.format(locale, "%d:%02d · аудио", seconds / 60, seconds % 60)
+                        playbackFeedback(status, "")
                     }
                 }
                 player.setOnErrorListener { failed, _, _ ->
                     if (playback === failed) {
                         stopPlayback()
-                        status.text = "Не удалось воспроизвести аудио"
+                        playbackFeedback(status, "Не удалось воспроизвести аудио")
                     }
                     true
                 }
                 player.prepareAsync()
             }.onFailure {
                 stopPlayback()
-                status.text = "Не удалось открыть аудио"
+                playbackFeedback(status, "Не удалось открыть аудио")
             }
         }
     }
@@ -1214,8 +1218,13 @@ class MainActivity : Activity() {
             stylePlaybackButton(it, false, name)
         }
         playbackButton = null
-        playbackStatus?.text = "Аудиозапись"
+        playbackStatus?.let { playbackFeedback(it, "") }
         playbackStatus = null
+    }
+
+    private fun playbackFeedback(status: TextView, value: String) {
+        status.text = value
+        status.visibility = if (value.isEmpty()) View.GONE else View.VISIBLE
     }
 
     private fun showSettings() {
@@ -1686,11 +1695,6 @@ class MainActivity : Activity() {
             }
             result
         }
-    }
-
-    private fun feedExcerpt(value: String): String {
-        if (value.codePointCount(0, value.length) <= 1000) return value
-        return value.substring(0, value.offsetByCodePoints(0, 1000)) + "…"
     }
 
     private fun attachmentIcons(entry: JournalEntry): View = row().apply {

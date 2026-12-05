@@ -13,8 +13,8 @@ android {
         applicationId 'com.lifelogger.app'
         minSdk 30
         targetSdk 35
-        versionCode providers.gradleProperty('versionCode').getOrElse('1001000').toInteger()
-        versionName providers.gradleProperty('versionName').getOrElse('1.1.0')
+        versionCode providers.gradleProperty('versionCode').getOrElse('1002000').toInteger()
+        versionName providers.gradleProperty('versionName').getOrElse('1.2.0')
     }
 
     signingConfigs {

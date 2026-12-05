@@ -8,6 +8,7 @@ import android.view.View
 import java.nio.ShortBuffer
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.log10
 import kotlin.math.min
 
 internal data class AudioWaveform(val peaks: IntArray, val seconds: Int) {
@@ -78,11 +79,12 @@ internal class WaveformView(context: Context, color: Int) : View(context) {
         if (peaks.isEmpty()) return
         val step = width.toFloat() / peaks.size
         val center = height / 2f
-        val loudest = max(1, peaks.max())
         paint.strokeWidth = min(resources.displayMetrics.density * 3, step * .55f)
         peaks.forEachIndexed { index, peak ->
             val x = (index + .5f) * step
-            val radius = max(.5f, (center - paint.strokeWidth) * peak / loudest)
+            val decibels = 20 * log10(max(1, peak) / 32768f)
+            val level = ((decibels + 48) / 48).coerceIn(0f, 1f)
+            val radius = max(.5f, (center - paint.strokeWidth) * level)
             canvas.drawLine(x, center - radius, x, center + radius, paint)
         }
     }

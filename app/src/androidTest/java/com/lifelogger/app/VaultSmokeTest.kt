@@ -36,10 +36,15 @@ class VaultSmokeTest : Instrumentation() {
     }
 
     override fun onStart() {
-        val result = runCatching { checkRecovery() }
+        val result = runCatching {
+            val text = "🌿".repeat(1000)
+            check(feedExcerpt(text) == text)
+            check(feedExcerpt(text + "🌿") == "$text…")
+            checkRecovery()
+        }
         val report = Bundle().apply {
             putString("stream", result.exceptionOrNull()?.stackTraceToString()
-                ?: "Vault smoke passed: staged recovery, damaged-record isolation, encrypted drafts, watch and widget inboxes, queued transcripts, failed writes, encrypted capture retry, MP3 conversion and migration, MP3 backup restore, media seeks, and waveform from decoded samples.\n")
+                ?: "Vault smoke passed: staged recovery, damaged-record isolation, encrypted drafts, watch and widget inboxes, queued transcripts, failed writes, encrypted capture retry, MP3 conversion and migration, MP3 backup restore, media seeks, waveform from decoded samples, and the 1000-character feed limit.\n")
         }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, report)
     }
