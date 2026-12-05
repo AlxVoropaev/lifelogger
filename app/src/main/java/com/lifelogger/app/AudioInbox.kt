@@ -6,6 +6,7 @@ import android.os.Looper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import com.lifelogger.storage.syncDirectory
 import com.lifelogger.sync.WatchAudioProtocol
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -26,14 +27,16 @@ import javax.crypto.spec.SecretKeySpec
 object AudioInbox {
     const val MAX_AUDIO_BYTES = WatchAudioProtocol.MAX_BYTES
     private val random = SecureRandom()
-    private val stageLock = Any()
+    private val stageLocks = Source.entries.associateWith { Any() }
+    private val keyLock = Any()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
     private val main = Handler(Looper.getMainLooper())
     private val magic = "LFLWATCH1".toByteArray(Charsets.US_ASCII)
 
     enum class Source(val directory: String, val filename: String, val mimeType: String) {
         WATCH("watch-inbox", "Запись с часов.m4a", "audio/mp4"),
-        WIDGET("widget-inbox", "Быстрая запись.wav", "audio/wav")
+        WIDGET("widget-inbox", "Быстрая запись.wav", "audio/wav"),
+        EDITOR("editor-inbox", "Восстановленная запись.wav", "audio/wav")
     }
 
     data class DrainResult(val imported: Int, val failed: Int)
@@ -46,44 +49,42 @@ object AudioInbox {
     /** Consumes exactly the advertised length, including retries, and leaves [audio] open. */
     fun stage(
         context: Context, id: UUID, recordedAtMillis: Long, expectedSize: Long, audio: InputStream,
-        source: Source = Source.WATCH
-    ) = synchronized(stageLock) {
+        source: Source = Source.WATCH, verifyEof: Boolean = false
+    ) = synchronized(stageLocks.getValue(source)) {
         require(recordedAtMillis > 0) { "Некорректное время записи" }
         require(expectedSize in 1..MAX_AUDIO_BYTES) { "Недопустимый размер записи" }
         val root = root(context, source)
         val target = AtomicFile(File(root, "$id.pending"))
-        if (hasReceipt(root, id) || target.baseFile.exists() ||
-            File(target.baseFile.path + ".bak").exists()) {
+        if (hasReceipt(root, id) || target.baseFile.isFile ||
+            File(target.baseFile.path + ".bak").isFile) {
             copyExactly(audio, null, expectedSize)
+            if (verifyEof) require(audio.read() == -1) { "Лишние данные в аудиозаписи" }
+            syncDirectory(root)
             notifyListeners()
             return@synchronized
         }
         val keyBytes = ByteArray(32).also(random::nextBytes)
-        val output = target.startWrite()
         try {
-            val key = SecretKeySpec(keyBytes, "AES")
-            val wrapper = Cipher.getInstance("AES/GCM/NoPadding").apply {
-                init(Cipher.ENCRYPT_MODE, inboxKey(context))
-                updateAAD(id.toString().toByteArray(Charsets.UTF_8))
+            target.writeChecked { output ->
+                val key = SecretKeySpec(keyBytes, "AES")
+                val wrapper = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                    init(Cipher.ENCRYPT_MODE, inboxKey(context))
+                    updateAAD(id.toString().toByteArray(Charsets.UTF_8))
+                }
+                val wrapped = wrapper.iv + wrapper.doFinal(keyBytes)
+                val header = DataOutputStream(output)
+                header.write(magic)
+                header.writeInt(wrapped.size)
+                header.write(wrapped)
+                val encrypted = Vault.Companion.ChunkOutput(output, key, "watch-inbox:$id", random)
+                DataOutputStream(encrypted).apply {
+                    writeLong(recordedAtMillis)
+                    writeLong(expectedSize)
+                }
+                copyExactly(audio, encrypted, expectedSize)
+                if (verifyEof) require(audio.read() == -1) { "Лишние данные в аудиозаписи" }
+                encrypted.finish()
             }
-            val wrapped = wrapper.iv + wrapper.doFinal(keyBytes)
-            val header = DataOutputStream(output)
-            header.write(magic)
-            header.writeInt(wrapped.size)
-            header.write(wrapped)
-            val encrypted = Vault.Companion.ChunkOutput(output, key, "watch-inbox:$id", random)
-            DataOutputStream(encrypted).apply {
-                writeLong(recordedAtMillis)
-                writeLong(expectedSize)
-            }
-            copyExactly(audio, encrypted, expectedSize)
-            encrypted.finish()
-            output.fd.sync()
-            target.finishWrite(output)
-            check(target.baseFile.isFile) { "Не удалось сохранить аудиозапись" }
-        } catch (error: Exception) {
-            target.failWrite(output)
-            throw error
         } finally {
             keyBytes.fill(0)
         }
@@ -93,9 +94,8 @@ object AudioInbox {
     /** Run on the diary's worker while unlocked. A broken recording does not hide other ones. */
     @Synchronized
     fun drain(context: Context, vault: Vault, autoTranscribe: Boolean = false): DrainResult {
-        val watch = drain(context, vault, Source.WATCH, autoTranscribe)
-        val widget = drain(context, vault, Source.WIDGET, autoTranscribe)
-        return DrainResult(watch.imported + widget.imported, watch.failed + widget.failed)
+        val results = Source.entries.map { drain(context, vault, it, autoTranscribe) }
+        return DrainResult(results.sumOf { it.imported }, results.sumOf { it.failed })
     }
 
     private fun drain(context: Context, vault: Vault, source: Source, autoTranscribe: Boolean): DrainResult {
@@ -120,22 +120,26 @@ object AudioInbox {
                     }
                     open(context, id, pending).use { input ->
                         val (timestamp, size) = readMetadata(input)
-                        vault.importQueuedRecording(id.toString(), timestamp, input, source.filename, source.mimeType)
-                        // importQueuedRecording may already have the entry after a previous crash.
-                        copyExactly(input, null, size - input.bytesRead)
-                        require(input.read() == -1) { "Лишние данные в аудиозаписи" }
+                        val media = java.io.PushbackInputStream(input, 12)
+                        val header = ByteArray(minOf(size, 12).toInt()).also { DataInputStream(media).readFully(it) }
+                        media.unread(header)
+                        val wav = header.size == 12 && String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                            String(header, 8, 4, Charsets.US_ASCII) == "WAVE"
+                        val mime = if (wav) "audio/wav" else source.mimeType
+                        val filename = if (wav) source.filename.removeSuffix(".m4a").removeSuffix(".wav") + ".wav"
+                            else source.filename
+                        vault.importQueuedRecording(id.toString(), timestamp, media, filename, mime)
+                        // A prior attempt may already have saved the entry without consuming the stream.
+                        if (media.read() != -1) {
+                            val discard = ByteArray(64 * 1024)
+                            try {
+                                while (media.read(discard) != -1) { /* Already validated above. */ }
+                            } finally { discard.fill(0) }
+                        }
+                        require(input.bytesRead == size) { "Лишние данные в аудиозаписи" }
                     }
                     if (autoTranscribe) transcriptionMarker(root, id.toString()).createNewFile()
-                    val marker = receipt.startWrite()
-                    try {
-                        marker.write(1)
-                        marker.fd.sync()
-                        receipt.finishWrite(marker)
-                        check(hasReceipt(root, id)) { "Не удалось подтвердить импорт аудиозаписи" }
-                    } catch (error: Exception) {
-                        receipt.failWrite(marker)
-                        throw error
-                    }
+                    receipt.writeChecked { it.write(1) }
                     imported++
                 }
                 pending.delete()
@@ -166,7 +170,8 @@ object AudioInbox {
     private fun transcriptionMarker(root: File, entryId: String) = File(root, "$entryId.transcribe")
 
     private fun root(context: Context, source: Source) = File(context.noBackupFilesDir, source.directory).apply {
-        check(mkdirs() || isDirectory) { "Не удалось создать папку для аудиозаписей" }
+        if (mkdirs()) syncDirectory(context.noBackupFilesDir)
+        check(isDirectory) { "Не удалось создать папку для аудиозаписей" }
     }
 
     private fun hasReceipt(root: File, id: UUID): Boolean {
@@ -180,11 +185,11 @@ object AudioInbox {
 
     private fun notifyListeners() { main.post { listeners.forEach { it() } } }
 
-    private fun inboxKey(context: Context): SecretKey {
+    private fun inboxKey(context: Context): SecretKey = synchronized(keyLock) {
         val alias = "${context.packageName}.watch-inbox.v1"
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+        (store.getKey(alias, null) as? SecretKey)?.let { return@synchronized it }
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
             init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
                 .setKeySize(256)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)

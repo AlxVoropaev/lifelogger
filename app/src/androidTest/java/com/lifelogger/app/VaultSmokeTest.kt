@@ -11,6 +11,8 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.RandomAccessFile
+import com.lifelogger.storage.EncryptedSpool
 import java.security.KeyStore
 import java.util.UUID
 import javax.crypto.Cipher
@@ -27,7 +29,7 @@ class VaultSmokeTest : Instrumentation() {
         val result = runCatching { checkRecovery() }
         val report = Bundle().apply {
             putString("stream", result.exceptionOrNull()?.stackTraceToString()
-                ?: "Vault smoke passed: recovery, damaged-record isolation, encrypted drafts, watch and widget inboxes, and queued transcripts.\n")
+                ?: "Vault smoke passed: staged recovery, damaged-record isolation, encrypted drafts, watch and widget inboxes, queued transcripts, failed writes, encrypted capture retry, and media seeks.\n")
         }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, report)
     }
@@ -85,9 +87,7 @@ class VaultSmokeTest : Instrumentation() {
             original.lock()
             original.unlockWithMaster(master)
             check(original.readDraft() == interrupted)
-            check(original.attachmentToCache(voice).let { file ->
-                try { file.readBytes().contentEquals(audio) } finally { file.delete() }
-            })
+            check(original.openAttachment(voice).use { it.readBytes() }.contentEquals(audio))
             original.saveDraft(draft)
             check(original.readDraft() == draft)
             draftFile.writeBytes(encryptedDraft.copyOf().apply { this[lastIndex] = (last().toInt() xor 1).toByte() })
@@ -102,15 +102,17 @@ class VaultSmokeTest : Instrumentation() {
             val tampered = backup.copyOf().apply { this[size / 2] = (this[size / 2].toInt() xor 1).toByte() }
             check(runCatching { restored.restoreBackup(tampered.inputStream(), master, binding()) }.isFailure)
             check(!restored.isInitialized)
-            restored.restoreBackup(backup.inputStream(), master, binding())
+            val stagedBackup = File(base, "backup.sealed")
+            EncryptedSpool.write(stagedBackup) { it.write(backup) }
+            EncryptedSpool.open(stagedBackup).use { restored.restoreBackup(it, master, binding()) }
             restored.lock()
             restored.unlockWithMaster(master)
             check(restored.entries().toSet() == setOf(first, second))
             check(restored.readDraft() == null)
             original.clearDraft()
             check(original.readDraft() == null)
-            check(restored.attachmentToCache(image).readBytes().contentEquals(photo))
-            check(restored.attachmentToCache(voice).readBytes().contentEquals(audio))
+            check(restored.openAttachment(image).use { it.readBytes() }.contentEquals(photo))
+            check(restored.openAttachment(voice).use { it.readBytes() }.contentEquals(audio))
             check(runCatching { restored.restoreBackup(backup.inputStream(), master, binding()) }.isFailure)
             val damaged = File(base, "restored-data").walkTopDown().single { it.name == "${first.id}.entry" }
             damaged.writeBytes(byteArrayOf(0))
@@ -152,7 +154,7 @@ class VaultSmokeTest : Instrumentation() {
             val received = watchVault.entries().single()
             check(received.id == recordingId.toString() && received.timestamp == recordingTime)
             check(AudioInbox.nextTranscription(watchContext, null) == null)
-            check(watchVault.attachmentToCache(received.attachments.single()).readBytes().contentEquals(audio))
+            check(watchVault.openAttachment(received.attachments.single()).use { it.readBytes() }.contentEquals(audio))
             watchVault.deleteEntry(received.id)
             val duplicate = payload.inputStream()
             AudioInbox.stage(watchContext, recordingId, recordingTime, audio.size.toLong(), duplicate)
@@ -179,7 +181,7 @@ class VaultSmokeTest : Instrumentation() {
             check(widgetEntry.timestamp == recordingTime)
             val widgetAudio = widgetEntry.attachments.single()
             check(widgetAudio.mimeType == "audio/wav" && widgetAudio.name == "Быстрая запись.wav")
-            check(watchVault.attachmentToCache(widgetAudio).readBytes().contentEquals(audio))
+            check(watchVault.openAttachment(widgetAudio).use { it.readBytes() }.contentEquals(audio))
             check(AudioInbox.nextTranscription(watchContext, watchJob.entryId) ==
                 AudioInbox.Transcription(AudioInbox.Source.WIDGET, widgetId.toString()))
             val watchEntry = checkNotNull(watchVault.readEntry(watchJob.entryId))
@@ -200,6 +202,52 @@ class VaultSmokeTest : Instrumentation() {
             )
             check(AudioInbox.drain(watchContext, watchVault, autoTranscribe = true) == AudioInbox.DrainResult(0, 1))
             check(AudioInbox.nextTranscription(watchContext, null) == null)
+            val diskEntry = JournalEntry(text = "Should fail before publication")
+            val entriesDirectory = File(context("watch").noBackupFilesDir, "journal-vault")
+                .listFiles()!!.single { it.isDirectory }
+            val blockedEntry = File(entriesDirectory, "${diskEntry.id}.entry").apply { mkdir() }
+            File(blockedEntry, "occupied").writeText("Keep the existing destination")
+            check(runCatching { watchVault.saveEntry(diskEntry) }.isFailure)
+            check(File(blockedEntry, "occupied").isFile)
+            blockedEntry.deleteRecursively()
+
+            val sound = ByteArray(150_000) { (it % 133).toByte() }
+            val seekable = restored.addAttachment(sound.inputStream(), "test.wav", "audio/wav")
+            restored.attachmentSource(seekable).use { media ->
+                val position = 64 * 1024 - 33
+                val slice = ByteArray(257)
+                check(media.readAt(position.toLong(), slice, 0, slice.size) == slice.size)
+                check(slice.contentEquals(sound.copyOfRange(position, position + slice.size)))
+                restored.lock()
+                check(runCatching { media.readAt(position.toLong(), slice, 0, slice.size) }.isFailure)
+            }
+            restored.unlockWithMaster(master)
+
+            val retryId = UUID.randomUUID()
+            val retryRoot = QuickRecordingService.recordingDirectory(watchContext).apply { mkdirs() }
+            val partial = File(retryRoot, "${retryId}_${recordingTime}.pcm-part")
+            EncryptedSpool.write(partial) { it.write(sound) }
+            val blockedPending = File(watchContext.noBackupFilesDir, "widget-inbox/$retryId.pending").apply { mkdir() }
+            File(blockedPending, "occupied").writeText("A directory cannot be a committed recording")
+            check(QuickRecordingService.retryRecordings(watchContext) == 1)
+            val retryFile = File(retryRoot, "${retryId}_${recordingTime}.pcm")
+            check(retryFile.isFile && !partial.exists())
+            blockedPending.deleteRecursively()
+            check(QuickRecordingService.retryRecordings(watchContext) == 0)
+            check(!retryFile.exists())
+            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(1, 1))
+            val recovered = checkNotNull(watchVault.readEntry(retryId.toString())).attachments.single()
+            val wav = watchVault.openAttachment(recovered).use { it.readBytes() }
+            check(wav.copyOfRange(0, 4).decodeToString() == "RIFF")
+            check(wav.copyOfRange(44, wav.size).contentEquals(sound))
+
+            val truncatedSpoolId = UUID.randomUUID()
+            val truncated = File(retryRoot, "${truncatedSpoolId}_${recordingTime}.pcm")
+            EncryptedSpool.write(truncated) { it.write(sound) }
+            RandomAccessFile(truncated, "rw").use { it.setLength(it.length() - 3) }
+            check(QuickRecordingService.retryRecordings(watchContext) == 1)
+            check(truncated.isFile)
+            check(!File(watchContext.noBackupFilesDir, "widget-inbox/$truncatedSpoolId.pending").exists())
             watchVault.lock()
             restored.lock()
             original.lock()

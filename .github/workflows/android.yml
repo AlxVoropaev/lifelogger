@@ -19,26 +19,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: ''
       - name: Install Android SDK packages
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
       - name: Build, lint, and test
         run: ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug :app:testDebugUnitTest :wear:assembleDebug :wear:lintDebug
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lifelogger-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lifelogger-watch-debug
           path: wear/build/outputs/apk/debug/wear-debug.apk
@@ -54,17 +54,14 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ github.ref_name }}
-      LIFELOGGER_STORE_PASSWORD: ${{ secrets.LIFELOGGER_STORE_PASSWORD }}
-      LIFELOGGER_KEY_ALIAS: ${{ secrets.LIFELOGGER_KEY_ALIAS }}
-      LIFELOGGER_KEY_PASSWORD: ${{ secrets.LIFELOGGER_KEY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: ''
       - name: Install Android SDK packages
@@ -85,9 +82,12 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a') as output:
               output.write(f'RELEASE_VERSION_NAME={tag[1:]}\nRELEASE_VERSION_CODE={code}\n')
           PY
-      - name: Restore signing key
+      - name: Build signed release
         env:
           KEYSTORE_BASE64: ${{ secrets.LIFELOGGER_KEYSTORE_BASE64 }}
+          LIFELOGGER_STORE_PASSWORD: ${{ secrets.LIFELOGGER_STORE_PASSWORD }}
+          LIFELOGGER_KEY_ALIAS: ${{ secrets.LIFELOGGER_KEY_ALIAS }}
+          LIFELOGGER_KEY_PASSWORD: ${{ secrets.LIFELOGGER_KEY_PASSWORD }}
         shell: bash
         run: |
           test -n "$KEYSTORE_BASE64" || { echo 'Missing LIFELOGGER_KEYSTORE_BASE64 secret'; exit 1; }
@@ -96,10 +96,11 @@ jobs:
           test -n "$LIFELOGGER_KEY_PASSWORD" || { echo 'Missing LIFELOGGER_KEY_PASSWORD secret'; exit 1; }
           umask 077
           keystore="$RUNNER_TEMP/lifelogger-release.jks"
+          trap 'rm -f "$keystore"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          printf 'LIFELOGGER_KEYSTORE=%s\n' "$keystore" >> "$GITHUB_ENV"
-      - name: Build signed release
-        run: ./gradlew --no-daemon :app:assembleRelease :wear:assembleRelease -PversionCode="$RELEASE_VERSION_CODE" -PversionName="$RELEASE_VERSION_NAME"
+          export LIFELOGGER_KEYSTORE="$keystore"
+          unset KEYSTORE_BASE64
+          ./gradlew --no-daemon :app:assembleRelease :wear:assembleRelease -PversionCode="$RELEASE_VERSION_CODE" -PversionName="$RELEASE_VERSION_NAME"
       - name: Verify and package APK
         shell: bash
         run: |
@@ -120,7 +121,7 @@ jobs:
           cp "$watch" release/lifelogger-watch.apk
           cd release
           sha256sum lifelogger.apk lifelogger-watch.apk > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: lifelogger-${{ github.ref_name }}
           path: release/*
@@ -141,6 +142,3 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" release/lifelogger.apk release/lifelogger-watch.apk release/SHA256SUMS --clobber
           gh release edit "$RELEASE_TAG" --draft=false --latest
-      - name: Remove signing key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/lifelogger-release.jks"

@@ -18,6 +18,7 @@ import android.os.ResultReceiver
 import android.widget.Toast
 import java.io.File
 import java.util.UUID
+import com.lifelogger.storage.EncryptedRecorder
 import java.util.concurrent.Executors
 
 class QuickRecordingService : Service() {
@@ -31,6 +32,7 @@ class QuickRecordingService : Service() {
     override fun onCreate() {
         super.onCreate()
         audio = JournalAudio(applicationContext, recordingDirectory(this))
+        worker.execute { File(cacheDir, "widget-recordings").deleteRecursively() }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -63,7 +65,7 @@ class QuickRecordingService : Service() {
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lifelogger:quick-recording")
                 .apply { acquire(20 * 60 * 1000L) }
             startedAt = System.currentTimeMillis()
-            audio.startRecording(::finishRecording)
+            audio.startRecording("${UUID.randomUUID()}_$startedAt", ::finishRecording)
             setPhase(Phase.RECORDING)
         } catch (_: Exception) {
             complete(R.string.widget_recording_start_failed)
@@ -73,18 +75,11 @@ class QuickRecordingService : Service() {
     private fun finishRecording() {
         if (phase != Phase.RECORDING) return
         setPhase(Phase.SAVING)
-        val timestamp = startedAt
         val recording = audio.finishRecording()
         worker.execute {
             val result = runCatching {
                 val file = recording.get()
-                try {
-                    file.inputStream().use { input ->
-                        AudioInbox.stage(this, UUID.randomUUID(), timestamp, file.length(), input, AudioInbox.Source.WIDGET)
-                    }
-                } finally {
-                    file.delete()
-                }
+                stageRecording(this, file)
             }
             main.post {
                 if (phase == Phase.SAVING) complete(
@@ -145,7 +140,6 @@ class QuickRecordingService : Service() {
         private const val EXTRA_REPLY = "reply"
         private const val CHANNEL_ID = "quick-recording"
         private const val NOTIFICATION_ID = 2
-        private var cachePrepared = false
         var phase = Phase.IDLE
             private set
 
@@ -154,13 +148,27 @@ class QuickRecordingService : Service() {
         fun startIntent(context: Context, reply: ResultReceiver) =
             Intent(context, QuickRecordingService::class.java).setAction(ACTION_START).putExtra(EXTRA_REPLY, reply)
 
-        /** Discard raw drafts left by a process that was killed during recording. Called on the main thread. */
-        fun recordingDirectory(context: Context) = File(context.cacheDir, "widget-recordings").apply {
-            if (!cachePrepared) {
-                listFiles()?.forEach { it.delete() }
-                cachePrepared = true
+        fun recordingDirectory(context: Context) = File(context.noBackupFilesDir, "widget-recordings")
+
+        @Synchronized
+        private fun stageRecording(context: Context, file: File) {
+            if (!file.isFile) return
+            val (id, timestamp) = file.nameWithoutExtension.split('_', limit = 2)
+            EncryptedRecorder.openWav(file).use { input ->
+                AudioInbox.stage(context, UUID.fromString(id), timestamp.toLong(),
+                    EncryptedRecorder.wavSize(file), input, AudioInbox.Source.WIDGET, verifyEof = true)
             }
-            mkdirs()
+            check(file.delete() || !file.exists()) { "Не удалось очистить сохранённую запись." }
+        }
+
+        /** Called when the diary opens. A failed transfer remains encrypted for another retry. */
+        fun retryRecordings(context: Context): Int {
+            val directory = recordingDirectory(context)
+            var failed = EncryptedRecorder.recover(directory)
+            directory.listFiles { file -> file.extension == "pcm" }?.forEach { file ->
+                if (runCatching { stageRecording(context, file) }.isFailure) failed++
+            }
+            return failed
         }
     }
 }

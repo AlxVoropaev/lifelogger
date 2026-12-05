@@ -6,6 +6,7 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import android.util.Base64
+import com.lifelogger.storage.syncDirectory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
@@ -48,9 +49,7 @@ class PinRetryException(val secondsRemaining: Long) : IOException("Повтор�
  * encrypts each entry and attachment independently. The master password wraps that key for
  * recovery. System authentication authorizes each use of a separate Android Keystore key.
  *
- * Only encrypted bytes are written to noBackupFilesDir. attachmentToCache is the intentional
- * plaintext exception: the caller must remove playback cache on lock/background and cold start.
- * Android Auto Backup must also be disabled in the application manifest.
+ * Files contain only encrypted payloads. Media is decrypted in bounded blocks in memory.
  *
  * Files are individually atomic, not an entire multi-entry transaction. A failed attachment
  * import can leave an encrypted orphan; it cannot corrupt a previously saved entry. There is
@@ -63,6 +62,7 @@ class Vault(context: Context) {
     private val random = SecureRandom()
     private var dataKey: ByteArray? = null
     private var config: JSONObject? = null
+    private var session = 0L
 
     val isInitialized: Boolean
         get() = File(root, "vault.json").exists() || File(root, "vault.json.bak").exists()
@@ -72,7 +72,7 @@ class Vault(context: Context) {
     @Synchronized fun setup(masterPassword: CharArray, deviceCipher: Cipher) {
         require(!isInitialized) { "Хранилище уже создано" }
         validateMaster(masterPassword)
-        root.mkdirs()
+        if (root.mkdirs()) syncDirectory(app.noBackupFilesDir)
         val key = randomBytes(32)
         val directory = "data-${UUID.randomUUID()}"
         val folder = File(root, directory)
@@ -84,7 +84,7 @@ class Vault(context: Context) {
             dataKey = key
         } catch (e: Exception) {
             key.fill(0)
-            folder.deleteRecursively()
+            if (e !is PublishedWriteException) folder.deleteRecursively()
             throw e
         }
     }
@@ -180,18 +180,19 @@ class Vault(context: Context) {
         dataKey?.fill(0)
         dataKey = null
         config = null
-        File(app.cacheDir, "vault-playback").deleteRecursively()
+        session++
     }
 
     @Synchronized fun entries(): List<JournalEntry> = readEntries().entries
 
-    @Synchronized fun readEntries(): VaultReadResult {
+    @Synchronized fun readEntries(checkActive: () -> Unit = {}): VaultReadResult {
         val folder = dataDirectory()
         var corrupt = 0
         val files = folder.listFiles() ?: throw VaultException("Не удалось прочитать хранилище")
         val result = files.filter { it.name.endsWith(".entry") || it.name.endsWith(".entry.bak") }
             .map { it.name.removeSuffix(".bak").removeSuffix(".entry") }.distinct()
             .mapNotNull { id ->
+                checkActive()
                 try {
                     validId(id)
                     readEntryFile(AtomicFile(File(folder, "$id.entry")), id)
@@ -286,52 +287,116 @@ class Vault(context: Context) {
     }
 
     /** Does not close the supplied stream. Save the returned metadata in an entry afterwards. */
-    @Synchronized fun addAttachment(input: InputStream, name: String, mimeType: String): Attachment {
-        val id = UUID.randomUUID().toString()
+    @Synchronized fun addAttachment(
+        input: InputStream, name: String, mimeType: String, id: String = UUID.randomUUID().toString()
+    ): Attachment {
+        validId(id)
         val target = AtomicFile(File(dataDirectory(), "$id.blob"))
-        val output = target.startWrite()
-        try {
+        return target.writeChecked { output ->
             val encrypted = ChunkOutput(output, currentKey(), "attachment:$id", random)
             val size = copyLimited(input, encrypted, MAX_ATTACHMENT_BYTES)
             encrypted.finish()
-            target.finishWrite(output)
-            return Attachment(id, name.take(255), mimeType.take(128), size)
-        } catch (e: Exception) {
-            target.failWrite(output)
-            throw e
+            Attachment(id, name.take(255), mimeType.take(128), size)
         }
     }
 
-    /** Decrypts and authenticates a complete attachment before returning a private cache file. */
-    @Synchronized fun attachmentToCache(attachment: Attachment): File {
+    /** Provides authenticated in-memory reads, including seeks for Android's media decoder. */
+    @Synchronized internal fun attachmentSource(attachment: Attachment): android.media.MediaDataSource {
         validateAttachment(attachment)
-        val folder = File(app.cacheDir, "vault-playback").apply { mkdirs() }
-        val extension = when {
-            attachment.mimeType.startsWith("image/") -> ".jpg"
-            attachment.mimeType.startsWith("video/") -> ".mp4"
-            attachment.mimeType.startsWith("audio/") -> ".m4a"
-            else -> ".bin"
-        }
-        val result = File.createTempFile("play-", extension, folder)
+        val file = RandomAccessFile(File(dataDirectory(), "${attachment.id}.blob"), "r")
+        val owner = session
+        val scope = "attachment:${attachment.id}"
         try {
-            FileOutputStream(result).use { output ->
-                FileInputStream(File(dataDirectory(), "${attachment.id}.blob")).use { raw ->
-                    val decrypted = ChunkInput(raw, currentKey(), "attachment:${attachment.id}")
-                    val size = copyLimited(decrypted, output, MAX_ATTACHMENT_BYTES)
-                    require(size == attachment.size) { "Размер вложения не совпадает" }
+            val prefix = ByteArray(12).also(file::readFully)
+            val attachmentSize = attachment.size
+            val frames = ((attachmentSize + CHUNK_SIZE - 1) / CHUNK_SIZE).toInt()
+            val footer = 12 + attachmentSize + frames * 20L
+            require(file.length() == footer + 20) { "Размер вложения не совпадает" }
+            file.seek(footer)
+            require(file.readInt() == 0) { "Вложение обрезано" }
+            val tag = ByteArray(16).also(file::readFully)
+            chunkCipher(Cipher.DECRYPT_MODE, streamKey(currentKey(), prefix, scope), prefix, frames, scope, true)
+                .doFinal(tag)
+            return object : android.media.MediaDataSource() {
+                private var cachedIndex = -1
+                private var buffer = ByteArray(0)
+                private var closed = false
+
+                override fun getSize() = attachmentSize
+
+                private fun block(index: Int): ByteArray {
+                    if (index != cachedIndex) {
+                        buffer.fill(0)
+                        cachedIndex = -1
+                        val start = index * CHUNK_SIZE.toLong()
+                        val count = min(CHUNK_SIZE.toLong(), attachmentSize - start).toInt()
+                        file.seek(12 + index * (CHUNK_SIZE + 20L))
+                        require(file.readInt() == count) { "Повреждён зашифрованный блок" }
+                        val encoded = ByteArray(count + 16).also(file::readFully)
+                        buffer = chunkCipher(Cipher.DECRYPT_MODE, streamKey(currentKey(), prefix, scope),
+                            prefix, index, scope, false).doFinal(encoded)
+                        cachedIndex = index
+                    }
+                    return buffer
+                }
+
+                override fun readAt(position: Long, bytes: ByteArray, offset: Int, size: Int): Int =
+                    synchronized(this@Vault) {
+                        check(!closed && owner == session) { "Хранилище заблокировано" }
+                        require(position >= 0 && offset >= 0 && size >= 0 && offset <= bytes.size - size)
+                        if (size == 0) return@synchronized 0
+                        if (position >= attachmentSize) return@synchronized -1
+                        val total = min(size.toLong(), attachmentSize - position).toInt()
+                        var copied = 0
+                        while (copied < total) {
+                            val current = position + copied
+                            val data = block((current / CHUNK_SIZE).toInt())
+                            val start = (current % CHUNK_SIZE).toInt()
+                            val count = min(total - copied, data.size - start)
+                            data.copyInto(bytes, offset + copied, start, start + count)
+                            copied += count
+                        }
+                        copied
+                    }
+
+                override fun close() = synchronized(this@Vault) {
+                    if (!closed) {
+                        closed = true
+                        buffer.fill(0)
+                        file.close()
+                    }
                 }
             }
-            return result
-        } catch (e: Exception) { result.delete(); throw e }
+        } catch (error: Throwable) {
+            file.close()
+            throw error
+        }
+    }
+
+    internal fun openAttachment(attachment: Attachment): InputStream {
+        val source = attachmentSource(attachment)
+        return object : InputStream() {
+            private var position = 0L
+            override fun read(): Int {
+                val one = ByteArray(1)
+                return if (read(one, 0, 1) == -1) -1 else one[0].toInt() and 255
+            }
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int =
+                source.readAt(position, bytes, offset, length).also { if (it > 0) position += it }
+            override fun close() = source.close()
+        }
     }
 
     /** Verifies the supplied master password, then writes a portable encrypted snapshot. */
-    @Synchronized fun exportBackup(output: OutputStream, masterPassword: CharArray) {
+    @Synchronized fun exportBackup(
+        output: OutputStream, masterPassword: CharArray, checkActive: () -> Unit = {}
+    ) {
+        checkActive()
         val c = config ?: throw VaultException("Хранилище заблокировано")
         val verified = masterKey(c, masterPassword)
         try { require(java.security.MessageDigest.isEqual(verified, dataKey)) { "Неверный мастер-пароль" } }
         finally { verified.fill(0) }
-        exportBackup(output)
+        exportBackup(output, checkActive)
     }
 
     /**
@@ -339,9 +404,9 @@ class Vault(context: Context) {
      * An unlocked session can snapshot without retaining or asking for the master password.
      * The caller owns [output] and must publish it only after successful return.
      */
-    @Synchronized fun exportBackup(output: OutputStream) {
+    @Synchronized fun exportBackup(output: OutputStream, checkActive: () -> Unit = {}) {
         val c = config ?: throw VaultException("Хранилище заблокировано")
-        val snapshot = readEntries()
+        val snapshot = readEntries(checkActive)
         require(snapshot.corruptEntryCount == 0) { "Есть повреждённые записи; копия не создана, чтобы не потерять их незаметно" }
         val header = DataOutputStream(output)
         header.write(BACKUP_MAGIC)
@@ -353,16 +418,20 @@ class Vault(context: Context) {
         val entries = snapshot.entries
         require(entries.size <= MAX_ENTRIES) { "Слишком много записей" }
         records.writeInt(entries.size)
-        entries.forEach { writeSized(records, entryJson(it).toString().toByteArray(Charsets.UTF_8), MAX_ENTRY_BYTES) }
+        entries.forEach {
+            checkActive()
+            writeSized(records, entryJson(it).toString().toByteArray(Charsets.UTF_8), MAX_ENTRY_BYTES)
+        }
         val attachments = entries.flatMap { it.attachments }.distinctBy { it.id }
         require(attachments.size <= MAX_BACKUP_ATTACHMENTS)
         require(attachments.sumOf { it.size } <= MAX_BACKUP_BYTES) { "Резервная копия превышает 1 ТБ" }
         records.writeInt(attachments.size)
         attachments.forEach { attachment ->
+            checkActive()
             writeSized(records, attachmentJson(attachment).toString().toByteArray(Charsets.UTF_8), MAX_METADATA_BYTES)
             records.writeLong(attachment.size)
             FileInputStream(File(dataDirectory(), "${attachment.id}.blob")).use { raw ->
-                val count = copyLimited(ChunkInput(raw, currentKey(), "attachment:${attachment.id}"), records, MAX_ATTACHMENT_BYTES)
+                val count = copyLimited(ChunkInput(raw, currentKey(), "attachment:${attachment.id}"), records, MAX_ATTACHMENT_BYTES, checkActive)
                 require(count == attachment.size) { "Вложение повреждено" }
             }
         }
@@ -374,7 +443,10 @@ class Vault(context: Context) {
      * Imports only into an uninitialized vault. Everything is verified in an encrypted staging
      * directory first; metadata is published last. Wrong passwords/truncation never replace data.
      */
-    @Synchronized fun restoreBackup(input: InputStream, masterPassword: CharArray, deviceCipher: Cipher) {
+    @Synchronized fun restoreBackup(
+        input: InputStream, masterPassword: CharArray, deviceCipher: Cipher, checkActive: () -> Unit = {}
+    ) {
+        checkActive()
         require(!isInitialized) { "Восстановление возможно только в пустое хранилище. Текущие записи сохранены." }
         validateMaster(masterPassword)
         val raw = DataInputStream(input)
@@ -390,7 +462,7 @@ class Vault(context: Context) {
         finally { kek.fill(0) }
         val localKey = randomBytes(32)
         val directory = "data-${UUID.randomUUID()}"
-        root.mkdirs()
+        if (root.mkdirs()) syncDirectory(app.noBackupFilesDir)
         val staging = File(root, directory).apply { check(mkdirs()) }
         var committed = false
         try {
@@ -400,6 +472,7 @@ class Vault(context: Context) {
             val referencedAttachments = HashMap<String, Attachment>()
             val ids = HashSet<String>()
             repeat(entryCount) {
+                checkActive()
                 val bytes = readSized(records, MAX_ENTRY_BYTES)
                 try {
                     val entry = parseEntry(JSONObject(String(bytes, Charsets.UTF_8)))
@@ -416,6 +489,7 @@ class Vault(context: Context) {
             val attachments = HashMap<String, Attachment>()
             var totalBytes = 0L
             repeat(attachmentCount) {
+                checkActive()
                 val attachment = parseAttachment(JSONObject(String(readSized(records, MAX_METADATA_BYTES), Charsets.UTF_8)))
                 require(attachments.put(attachment.id, attachment) == null) { "Повторяющееся вложение" }
                 val size = records.readLong()
@@ -424,19 +498,23 @@ class Vault(context: Context) {
                 require(totalBytes <= MAX_BACKUP_BYTES) { "Резервная копия превышает 1 ТБ" }
                 require(staging.usableSpace > size + size / 1000 + 16 * 1024 * 1024) { "Недостаточно места для восстановления вложения" }
                 val target = AtomicFile(File(staging, "${attachment.id}.blob"))
-                val file = target.startWrite()
-                try {
+                target.writeChecked { file ->
                     val encrypted = ChunkOutput(file, SecretKeySpec(localKey, "AES"), "attachment:${attachment.id}", random)
-                    copyExactly(records, encrypted, size)
+                    copyExactly(records, encrypted, size, checkActive)
                     encrypted.finish()
-                    target.finishWrite(file)
-                } catch (e: Exception) { target.failWrite(file); throw e }
+                }
             }
             // Reading EOF verifies the final authenticated chunk, so truncation is never accepted.
             require(records.read() == -1) { "Лишние данные в резервной копии" }
             referencedAttachments.values.forEach { require(attachments[it.id] == it) { "В резервной копии отсутствует вложение" } }
-            writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
-            committed = true
+            checkActive()
+            try {
+                writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
+                committed = true
+            } catch (error: PublishedWriteException) {
+                committed = true // The metadata can already reference staging.
+                throw error
+            }
             lock()
             config = c
             dataKey = localKey.copyOf()
@@ -526,7 +604,7 @@ class Vault(context: Context) {
         private const val DRAFT_FILE = "editor.draft"
         private const val DRAFT_SCOPE = "editor-draft:v1"
         private const val MAX_METADATA_BYTES = 32 * 1024
-        private const val MAX_ATTACHMENT_BYTES = 512L * 1024 * 1024
+        internal const val MAX_ATTACHMENT_BYTES = 512L * 1024 * 1024
         private const val MAX_BACKUP_BYTES = 1024L * 1024 * 1024 * 1024
         private const val MAX_ENTRIES = 100_000
         private const val MAX_ATTACHMENTS = 100
@@ -564,9 +642,7 @@ class Vault(context: Context) {
             return cipher.doFinal(encoded, 12, encoded.size - 12)
         }
         private fun writeAtomic(target: AtomicFile, bytes: ByteArray) {
-            val output = target.startWrite()
-            try { output.write(bytes); target.finishWrite(output) }
-            catch (e: Exception) { target.failWrite(output); throw e }
+            target.writeChecked { it.write(bytes) }
         }
         private fun readAtomic(file: AtomicFile, maxBytes: Int): ByteArray = file.openRead().use {
             val output = ByteArrayOutputStream()
@@ -594,11 +670,14 @@ class Vault(context: Context) {
             require(size in 0..limit)
             return ByteArray(size).also { input.readFully(it) }
         }
-        private fun copyLimited(input: InputStream, output: OutputStream, limit: Long): Long {
+        private fun copyLimited(
+            input: InputStream, output: OutputStream, limit: Long, checkActive: () -> Unit = {}
+        ): Long {
             val buffer = ByteArray(CHUNK_SIZE)
             var count = 0L
             try {
                 while (true) {
+                    checkActive()
                     val n = input.read(buffer)
                     if (n == -1) return count
                     if (n == 0) continue
@@ -608,11 +687,14 @@ class Vault(context: Context) {
                 }
             } finally { buffer.fill(0) }
         }
-        private fun copyExactly(input: InputStream, output: OutputStream, size: Long) {
+        private fun copyExactly(
+            input: InputStream, output: OutputStream, size: Long, checkActive: () -> Unit
+        ) {
             val buffer = ByteArray(CHUNK_SIZE)
             var remaining = size
             try {
                 while (remaining > 0) {
+                    checkActive()
                     val n = input.read(buffer, 0, min(buffer.size.toLong(), remaining).toInt())
                     if (n == -1) throw EOFException("Обрезанная резервная копия")
                     if (n == 0) continue

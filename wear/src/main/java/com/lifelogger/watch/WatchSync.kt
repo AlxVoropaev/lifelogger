@@ -16,6 +16,7 @@ import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import com.lifelogger.sync.WatchAudioProtocol
+import com.lifelogger.storage.EncryptedRecorder
 import java.io.BufferedOutputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -59,13 +60,14 @@ internal object WatchSync {
     }
 
     fun pending(context: Context): List<File> =
-        WatchRecording.directory(context).listFiles { file -> file.isFile && file.name.endsWith(".m4a") }
+        WatchRecording.directory(context).listFiles { file -> file.isFile && file.extension in recordingExtensions }
             ?.sortedBy { it.lastModified() }.orEmpty()
 
     fun hasQueuedAudio(context: Context): Boolean =
         WatchRecording.directory(context).listFiles()?.any { it.isFile && it.extension in queueExtensions } == true
 
-    private val queueExtensions = setOf("ready", "m4a")
+    private val recordingExtensions = setOf("m4a", "pcm")
+    private val queueExtensions = recordingExtensions + "ready"
 }
 
 class WatchConnectionListener : WearableListenerService() {
@@ -155,8 +157,9 @@ class WatchSyncJobService : JobService() {
             val nodes = Tasks.await(Wearable.getNodeClient(context).connectedNodes, 15, TimeUnit.SECONDS)
             if (nodes.none { it.id == nodeId && it.isNearby }) throw IOException("Phone is no longer nearby")
             val (id, recordedAt) = file.nameWithoutExtension.split('_', limit = 2)
+            val pcm = file.extension == "pcm"
             val header = WatchAudioProtocol.Header(
-                UUID.fromString(id), recordedAt.toLong(), WatchRecording.clearSize(file)
+                UUID.fromString(id), recordedAt.toLong(), if (pcm) EncryptedRecorder.wavSize(file) else WatchRecording.clearSize(file)
             )
             val channel = Tasks.await(client.openChannel(nodeId, WatchAudioProtocol.PATH), 15, TimeUnit.SECONDS)
             openChannel.set(channel)
@@ -169,7 +172,8 @@ class WatchSyncJobService : JobService() {
                     val output = Tasks.await(client.getOutputStream(channel), 15, TimeUnit.SECONDS)
                     DataOutputStream(BufferedOutputStream(output)).use { stream ->
                         if (response.read() != WatchAudioProtocol.READY) throw IOException("Phone is not ready")
-                        WatchRecording.open(context, file).use { audio ->
+                        val recording = if (pcm) EncryptedRecorder.openWav(file) else WatchRecording.open(context, file)
+                        recording.use { audio ->
                             WatchAudioProtocol.write(stream, header, audio)
                         }
                         if (response.read() != WatchAudioProtocol.COMMITTED) {

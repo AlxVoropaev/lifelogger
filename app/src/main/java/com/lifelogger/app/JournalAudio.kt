@@ -1,135 +1,55 @@
 package com.lifelogger.app
 
-import android.Manifest
-import android.annotation.SuppressLint
 import android.content.Context
-import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Handler
 import android.os.Looper
+import com.lifelogger.storage.EncryptedRecorder
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.io.InputStream
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
-/** Private plaintext drafts exist only until attachment import or close(). */
-class JournalAudio(private val context: Context, private val recordingDirectory: File = context.cacheDir) : AutoCloseable {
+internal class JournalAudio(
+    private val context: Context,
+    private val recordingDirectory: File = editorDirectory(context)
+) : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
-    private val drafts = mutableListOf<File>()
-    private var session: Recording? = null
+    private val recorder = EncryptedRecorder(context)
     private var recognitionCallback: ((Result<String>) -> Unit)? = null
-    private var upload: java.net.HttpURLConnection? = null
+    @Volatile private var upload: java.net.HttpURLConnection? = null
     private var closed = false
 
-    val isRecording: Boolean get() = session != null
+    val isRecording get() = recorder.isRecording
 
-    private class Recording(val recorder: AudioRecord, val file: File) {
-        @Volatile var running = true
-        var task: Future<*>? = null
-        @Volatile var error: Throwable? = null
-    }
-
-    /** Requires RECORD_AUDIO permission. Records mono 16 kHz PCM in a WAV container. */
-    fun startRecording(onCaptureEnded: () -> Unit = {}) {
+    fun startRecording(id: String, onCaptureEnded: () -> Unit = {}) {
         checkMainThread()
-        check(!closed) { "Аудиозапись уже закрыта" }
-        check(session == null) { "Запись уже идёт" }
-        check(activeCapture == null) { "Остановите текущую запись аудио." }
-        check(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            "Разрешите доступ к микрофону"
-        }
-        val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        check(minimum > 0) { "Микрофон не поддерживает запись 16 кГц" }
-        val recorder = AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.MIC)
-            .setAudioFormat(AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-            .setBufferSizeInBytes(maxOf(minimum * 2, 8192))
-            .build()
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            error("Не удалось открыть микрофон")
-        }
-        val file = try {
-            File.createTempFile("journal-recording-", ".wav", recordingDirectory)
-        } catch (error: Throwable) {
-            recorder.release()
-            throw error
-        }
-        drafts.add(file)
-        val recording = Recording(recorder, file)
-        try {
-            recorder.startRecording()
-            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Микрофон занят" }
-        } catch (error: Throwable) {
-            recorder.release()
-            drafts.remove(file)
-            file.delete()
-            throw error
-        }
-        session = recording
-        activeCapture = recording
-        recording.task = worker.submit {
-            try {
-                RandomAccessFile(file, "rw").use { output ->
-                    output.write(wavHeader(0))
-                    val buffer = ByteArray(8192)
-                    var written = 0
-                    while (recording.running && written < MAX_RECORDING_BYTES) {
-                        val count = recorder.read(buffer, 0, minOf(buffer.size, MAX_RECORDING_BYTES - written))
-                        if (count < 0 && recording.running) error("Ошибка микрофона ($count)")
-                        if (count <= 0) break
-                        output.write(buffer, 0, count)
-                        written += count
-                    }
-                    check(written > 0) { "Аудиозапись пуста" }
-                    output.seek(0)
-                    output.write(wavHeader(written))
-                    output.fd.sync()
-                }
-            } catch (error: Throwable) {
-                recording.error = error
-            } finally {
-                recording.running = false
-                runCatching { recorder.stop() }
-                recorder.release()
-                main.post {
-                    if (activeCapture === recording) activeCapture = null
-                    if (session === recording) onCaptureEnded()
-                }
-            }
-        }
+        check(!closed)
+        check(recordingDirectory.mkdirs() || recordingDirectory.isDirectory)
+        recorder.start(File(recordingDirectory, "$id.pcm"), 32 * 1024 * 1024, onCaptureEnded)
     }
 
-    /** Transfers ownership of the WAV to the caller, including cleanup after encryption. */
     fun finishRecording(): Future<File> {
         checkMainThread()
-        val recording = checkNotNull(session) { "Нет активной записи" }
-        session = null
-        drafts.remove(recording.file)
-        recording.running = false
-        runCatching { recording.recorder.stop() }
-        return worker.submit<File> {
-            recording.error?.let {
-                recording.file.delete()
-                throw it
-            }
-            recording.file
-        }
+        return recorder.finish()
     }
 
-    internal fun transcribeOnline(file: File, settings: PolzaSettings, attachment: Attachment, onResult: (Result<String>) -> Unit) {
+    fun transcribeOnline(
+        settings: PolzaSettings,
+        attachment: Attachment,
+        openAudio: () -> InputStream,
+        onResult: (Result<String>) -> Unit
+    ) {
         checkMainThread()
         val connection = polzaConnection()
         upload = connection
         recognitionCallback = onResult
         worker.execute {
-            val result = runCatching { transcribeWithPolza(connection, settings.key(), file, attachment) }
+            val result = runCatching {
+                check(upload === connection) { "Распознавание отменено" }
+                transcribeWithPolza(connection, settings.key(), attachment, openAudio)
+            }
             connection.disconnect()
             main.post {
                 if (upload === connection) {
@@ -146,8 +66,9 @@ class JournalAudio(private val context: Context, private val recordingDirectory:
     }
 
     private fun finishRecognition(result: Result<String>) {
-        upload?.disconnect()
+        val connection = upload
         upload = null
+        connection?.disconnect()
         val callback = recognitionCallback
         recognitionCallback = null
         if (!closed) callback?.invoke(result)
@@ -159,36 +80,35 @@ class JournalAudio(private val context: Context, private val recordingDirectory:
         if (closed) return
         closed = true
         finishRecognition(Result.failure(IllegalStateException("Аудиозапись закрыта")))
-        session?.let { recording ->
-            recording.running = false
-            runCatching { recording.recorder.stop() }
-        }
-        session = null
-        worker.execute { drafts.forEach { it.delete() } }
+        recorder.close()
         worker.shutdown()
     }
 
-    private fun checkMainThread() = check(Looper.myLooper() == Looper.getMainLooper()) { "Вызов требуется в основном потоке" }
+    companion object {
+        private fun editorDirectory(context: Context) = File(context.noBackupFilesDir, "editor-recordings")
 
-    private fun wavHeader(payloadLength: Int): ByteArray = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-        put("RIFF".toByteArray(Charsets.US_ASCII))
-        putInt(payloadLength + 36)
-        put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
-        putInt(16)
-        putShort(1)
-        putShort(1)
-        putInt(SAMPLE_RATE)
-        putInt(SAMPLE_RATE * 2)
-        putShort(2)
-        putShort(16)
-        put("data".toByteArray(Charsets.US_ASCII))
-        putInt(payloadLength)
-    }.array()
-
-    private companion object {
-        var activeCapture: Recording? = null // Accessed only on the main thread.
-        const val SAMPLE_RATE = 16_000
-        // Keeps a recording below the vault's per-attachment memory budget (~17 minutes).
-        const val MAX_RECORDING_BYTES = 32 * 1024 * 1024
+        /** Recover recordings whose draft was interrupted before the capture could be attached. */
+        fun retryEditorRecordings(context: Context, vault: Vault): Int {
+            val directory = editorDirectory(context)
+            var failed = EncryptedRecorder.recover(directory)
+            directory.listFiles { file -> file.extension == "pcm" }?.forEach { file ->
+                if (runCatching {
+                    val (id, timestamp, entryId) = file.nameWithoutExtension.split('_', limit = 3)
+                    val draft = runCatching { vault.readDraft()?.entry }.getOrNull()
+                    val attachment = draft?.takeIf { it.id == entryId }?.attachments?.firstOrNull { it.id == id }
+                        ?: vault.readEntry(entryId)?.attachments?.firstOrNull { it.id == id }
+                    if (attachment == null) {
+                        EncryptedRecorder.openWav(file).use { input ->
+                            AudioInbox.stage(context, UUID.fromString(id), timestamp.toLong(),
+                                EncryptedRecorder.wavSize(file), input, AudioInbox.Source.EDITOR, verifyEof = true)
+                        }
+                    }
+                    check(file.delete() || !file.exists())
+                }.isFailure) failed++
+            }
+            return failed
+        }
     }
+
+    private fun checkMainThread() = check(Looper.myLooper() == Looper.getMainLooper())
 }

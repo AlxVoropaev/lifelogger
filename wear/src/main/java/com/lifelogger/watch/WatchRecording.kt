@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Log
 import com.lifelogger.sync.WatchAudioProtocol
+import com.lifelogger.storage.EncryptedRecorder
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -171,7 +172,9 @@ object WatchRecording {
     /** Finalized files remain available for retry if encryption fails. */
     @Synchronized
     fun recover(context: Context) {
-        directory(context).listFiles()?.forEach { file ->
+        val directory = directory(context)
+        EncryptedRecorder.recover(directory)
+        directory.listFiles()?.forEach { file ->
             when (file.extension) {
                 "partial" -> if (RecordingService.state.phase == RecordingService.Phase.IDLE) file.delete()
                 "encrypting" -> file.delete()

@@ -5,7 +5,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONObject
-import java.io.File
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
@@ -57,7 +58,7 @@ internal class PolzaSettings(context: Context) {
 internal fun polzaConnection() =
     URL("https://polza.ai/api/v1/audio/transcriptions").openConnection() as HttpURLConnection
 
-internal fun transcribeWithPolza(connection: HttpURLConnection, key: String, file: File, attachment: Attachment): String {
+internal fun transcribeWithPolza(connection: HttpURLConnection, key: String, attachment: Attachment, openAudio: () -> InputStream): String {
     val boundary = UUID.randomUUID().toString()
     val mime = attachment.mimeType.lowercase().takeIf { it.matches(Regex("audio/[a-z0-9.+-]+")) }
         ?: "application/octet-stream"
@@ -76,15 +77,27 @@ internal fun transcribeWithPolza(connection: HttpURLConnection, key: String, fil
         doOutput = true
         setRequestProperty("Authorization", "Bearer $key")
         setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        setFixedLengthStreamingMode(header.size + file.length() + end.size)
+        setFixedLengthStreamingMode(header.size + attachment.size + end.size)
     }
     connection.outputStream.use { output ->
         output.write(header)
-        file.inputStream().use { it.copyTo(output) }
+        openAudio().use { it.copyTo(output) }
         output.write(end)
     }
     val status = connection.responseCode
     check(status in 200..299) { "Polza.ai вернул HTTP $status. Можно ввести текст вручную." }
-    return JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+    return JSONObject(connection.inputStream.use { input ->
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            check(output.size() + count <= MAX_RESPONSE_BYTES) { "Слишком большой ответ Polza.ai." }
+            output.write(buffer, 0, count)
+        }
+        output.toString("UTF-8")
+    })
         .getString("text").trim().also { check(it.isNotBlank()) { "Речь не распознана." } }
 }
+
+private const val MAX_RESPONSE_BYTES = 1024 * 1024

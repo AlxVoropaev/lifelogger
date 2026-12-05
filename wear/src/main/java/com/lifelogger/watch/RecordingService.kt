@@ -10,24 +10,26 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.MediaRecorder
-import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import java.io.File
-import java.io.RandomAccessFile
 import java.util.UUID
+import com.lifelogger.storage.EncryptedRecorder
 import java.util.concurrent.Executors
 
 class RecordingService : Service() {
-    private var recorder: MediaRecorder? = null
-    private var temporary: File? = null
+    private lateinit var recorder: EncryptedRecorder
     private var wakeLock: PowerManager.WakeLock? = null
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
+
+    override fun onCreate() {
+        super.onCreate()
+        recorder = EncryptedRecorder(applicationContext)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -62,34 +64,13 @@ class RecordingService : Service() {
                 .addAction(Notification.Action.Builder(null, "Стоп", stop).build())
                 .build()
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            val file = File(WatchRecording.directory(this), "${UUID.randomUUID()}_${System.currentTimeMillis()}.partial")
-            temporary = file
-            @Suppress("DEPRECATION")
-            val audio = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else MediaRecorder()
-            recorder = audio
-            audio.setAudioSource(MediaRecorder.AudioSource.MIC)
-            audio.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            audio.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            audio.setAudioChannels(1)
-            audio.setAudioSamplingRate(44100)
-            audio.setAudioEncodingBitRate(64000)
-            audio.setMaxFileSize(120L * 1024 * 1024)
-            audio.setOutputFile(file.absolutePath)
-            audio.setOnErrorListener { _, _, _ -> main.post { finishRecording("Микрофон прервал запись") } }
-            audio.setOnInfoListener { _, what, _ ->
-                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED) {
-                    main.post { finishRecording("Достигнут предел размера. Запись сохранена.") }
-                }
-            }
-            audio.prepare()
-            audio.start()
+            val file = File(WatchRecording.directory(this), "${UUID.randomUUID()}_${System.currentTimeMillis()}.pcm")
             wakeLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lifelogger:watch-recording").apply { acquire() }
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lifelogger:watch-recording").apply { acquire(60 * 60 * 1000L) }
+            recorder.start(file, 120 * 1024 * 1024) { finishRecording() }
             state = State(Phase.RECORDING, SystemClock.elapsedRealtime())
         } catch (error: Exception) {
-            releaseRecorder()
-            temporary?.delete()
-            temporary = null
+            releaseWakeLock()
             state = State(message = "Не удалось начать запись. Проверьте микрофон и свободное место.")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -97,47 +78,19 @@ class RecordingService : Service() {
     }
 
     private fun finishRecording(interruption: String? = null) {
-        val audio = recorder ?: return
-        val file = temporary ?: return
+        if (!recorder.isRecording) return
         val duration = (SystemClock.elapsedRealtime() - state.startedAt) / 1000
         state = state.copy(phase = Phase.SAVING, message = "Сохраняем аудио…", durationSeconds = duration)
-        var failure: Exception? = null
-        try {
-            audio.stop()
-            RandomAccessFile(file, "rw").use { it.fd.sync() }
-        } catch (error: Exception) {
-            failure = error
-        } finally {
-            releaseRecorder()
-            temporary = null
-        }
-        if (failure != null) {
-            file.delete()
-            state = State(message = "Запись не сохранилась. Попробуйте записать ещё раз.")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
+        val recording = recorder.finish()
         worker.execute {
-            val ready = File(file.parentFile, file.name.removeSuffix(".partial") + ".ready")
-            val result = runCatching {
-                check(file.renameTo(ready)) { "Не удалось завершить запись" }
-                WatchRecording.save(this, ready)
-            }
-            val recoverable = ready.exists()
-            val queuedName = result.getOrNull()?.name
-                ?: if (recoverable) ready.nameWithoutExtension + ".m4a" else null
-            val message = when {
-                result.isSuccess -> interruption ?: "Сохранено на часах"
-                recoverable -> "Передача будет повторена"
-                else -> "Не удалось сохранить запись"
-            }
+            val file = runCatching { recording.get() }.getOrNull()
             WatchSync.schedule(this)
             main.post {
+                releaseWakeLock()
                 state = State(
-                    message = message,
-                    durationSeconds = if (queuedName != null) duration else 0,
-                    queuedName = queuedName
+                    message = if (file != null) interruption ?: "Сохранено на часах" else "Не удалось сохранить запись",
+                    durationSeconds = if (file != null) duration else 0,
+                    queuedName = file?.name
                 )
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -145,15 +98,15 @@ class RecordingService : Service() {
         }
     }
 
-    private fun releaseRecorder() {
-        recorder?.let { runCatching { it.release() } }
-        recorder = null
+    private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
     }
 
     override fun onDestroy() {
-        if (recorder != null) finishRecording("Запись остановлена")
+        if (recorder.isRecording) finishRecording("Запись остановлена")
+        recorder.close()
+        releaseWakeLock()
         worker.shutdown()
         super.onDestroy()
     }
