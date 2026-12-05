@@ -15,11 +15,13 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Log
 import android.widget.Toast
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -45,32 +47,40 @@ class ReleaseUpdater(
     fun checkForUpdates(manual: Boolean = false) {
         if (!canPresent()) return
         val now = System.currentTimeMillis()
-        val elapsed = now - preferences.getLong("last-check", 0)
+        val elapsed = now - preferences.getLong(LAST_SUCCESSFUL_CHECK, 0)
         if (!manual && elapsed in 0 until CHECK_INTERVAL_MS) return
-        if (!busy.compareAndSet(false, true)) return
-        preferences.edit().putLong("last-check", now).apply()
+        if (!busy.compareAndSet(false, true)) {
+            if (manual) message("Обновление уже проверяется или скачивается")
+            return
+        }
+        if (manual && watch) message("Проверяем обновления…")
         worker.execute {
             try {
                 val release = latestRelease()
                 ui {
                     busy.set(false)
+                    if (!canPresent()) return@ui
+                    preferences.edit().putLong(LAST_SUCCESSFUL_CHECK, System.currentTimeMillis()).apply()
                     if (release == null) {
                         if (manual) message("У вас последняя версия")
-                    } else if (canPresent()) {
+                    } else if (watch) {
+                        download(release)
+                    } else {
                         AlertDialog.Builder(activity)
                             .setTitle("Обновление ${release.tag}")
-                            .setMessage(if (watch) "Скачать с GitHub?" else
-                                "Скачать новую версию с GitHub? После проверки APK Android предложит подтвердить установку. Записи и настройки сохранятся.")
+                            .setMessage("Скачать новую версию с GitHub? После проверки APK Android предложит подтвердить установку. Записи и настройки сохранятся.")
                             .setNegativeButton("Позже", null)
                             .setPositiveButton("Скачать") { _, _ -> download(release) }
                             .show()
-                    } else {
-                        preferences.edit().remove("last-check").apply()
                     }
                 }
             } catch (error: Exception) {
                 busy.set(false)
-                if (manual) ui { message(error.message ?: "Не удалось проверить обновления") }
+                Log.w(LOG_TAG, "Update check failed", error)
+                if (manual) ui {
+                    message(if (error is IOException) "Не удалось связаться с GitHub. Проверьте сеть."
+                        else error.message ?: "Не удалось проверить обновления")
+                }
             }
         }
     }
@@ -82,6 +92,7 @@ class ReleaseUpdater(
         val name = pending ?: preferences.getString("ready-apk", null) ?: return false
         if (pending != null && !activity.packageManager.canRequestPackageInstalls()) {
             preferences.edit().remove("pending-apk").apply()
+            if (watch) message("Разрешите установку и снова нажмите номер версии")
             return false
         }
         if (!busy.compareAndSet(false, true)) return true
@@ -96,7 +107,7 @@ class ReleaseUpdater(
                     }
                 }
             } catch (error: Exception) {
-                preferences.edit().remove("ready-apk").remove("pending-apk").remove("last-check").apply()
+                preferences.edit().remove("ready-apk").remove("pending-apk").remove(LAST_SUCCESSFUL_CHECK).apply()
                 ui { message(error.message ?: "Не удалось открыть обновление") }
             } finally {
                 busy.set(false)
@@ -190,6 +201,8 @@ class ReleaseUpdater(
                     }
                 }
             } catch (error: Exception) {
+                Log.w(LOG_TAG, "Update download or verification failed", error)
+                preferences.edit().remove(LAST_SUCCESSFUL_CHECK).apply()
                 ui { message(error.message ?: "Не удалось скачать обновление") }
             } finally {
                 temporary.delete()
@@ -235,7 +248,7 @@ class ReleaseUpdater(
         } else {
             AlertDialog.Builder(activity)
                 .setTitle(if (watch) "Установка APK" else "Разрешение на установку")
-                .setMessage(if (watch) "Разрешите установку." else
+                .setMessage(if (watch) "Разрешите установку неизвестных приложений и вернитесь в LifeLogger." else
                     "Разрешите LifeLogger устанавливать обновления в следующем окне Android. Затем Android отдельно запросит подтверждение установки.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton(if (watch) "Настройки" else "Открыть настройки") { _, _ ->
@@ -244,6 +257,7 @@ class ReleaseUpdater(
                         activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")))
                     } catch (error: Exception) {
                         preferences.edit().remove("pending-apk").apply()
+                        Log.w(LOG_TAG, "Unable to open unknown app source settings", error)
                         message("Не удалось открыть настройки установки")
                     }
                 }.show()
@@ -260,6 +274,7 @@ class ReleaseUpdater(
                 clipData = ClipData.newRawUri("LifeLogger update", uri)
             })
         } catch (error: Exception) {
+            Log.w(LOG_TAG, "Unable to open package installer", error)
             message("Не удалось открыть установщик Android")
         }
     }
@@ -294,6 +309,8 @@ class ReleaseUpdater(
     private fun message(text: String) = Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
 
     companion object {
+        private const val LOG_TAG = "ReleaseUpdater"
+        private const val LAST_SUCCESSFUL_CHECK = "last-successful-check"
         private const val CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private const val MAX_METADATA_BYTES = 512 * 1024
         private const val MAX_APK_BYTES = 200 * 1024 * 1024L

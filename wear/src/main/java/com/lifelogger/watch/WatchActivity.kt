@@ -22,6 +22,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import com.lifelogger.update.ReleaseUpdater
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -47,11 +48,15 @@ class WatchActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val screen = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.rgb(16, 26, 21))
+        }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(26), dp(12), dp(26), dp(12))
-            setBackgroundColor(Color.rgb(16, 26, 21))
+            setPadding(dp(26), 0, dp(26), 0)
         }
         brandIcon = ImageView(this).apply {
             setImageResource(R.mipmap.lifelogger_icon)
@@ -76,16 +81,33 @@ class WatchActivity : Activity() {
             maxLines = 3
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        container.addView(brandIcon, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-            bottomMargin = dp(4)
+        container.addView(brandIcon, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+            bottomMargin = dp(2)
         })
         container.addView(timer, LinearLayout.LayoutParams(-1, -2))
         container.addView(status, LinearLayout.LayoutParams(-1, -2))
         container.addView(button, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
-            topMargin = dp(8)
+            topMargin = dp(6)
         })
+        val version = TextView(this).apply {
+            text = "v${BuildConfig.VERSION_NAME}"
+            textSize = 10f
+            gravity = Gravity.CENTER
+            setTextColor(Color.LTGRAY)
+            contentDescription = "Версия ${BuildConfig.VERSION_NAME}. Проверить обновления"
+            isFocusable = true
+            setOnClickListener {
+                if (RecordingService.state.phase == RecordingService.Phase.IDLE) {
+                    updater.checkForUpdates(manual = true)
+                } else {
+                    Toast.makeText(this@WatchActivity, "Дождитесь окончания записи", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        screen.addView(container, LinearLayout.LayoutParams(-1, 0, 1f))
+        screen.addView(version, LinearLayout.LayoutParams(dp(88), dp(48)))
         render()
-        setContentView(container)
+        setContentView(screen)
         if (RecordingService.state.phase == RecordingService.Phase.IDLE) {
             val worker = Executors.newSingleThreadExecutor()
             worker.execute {
@@ -172,6 +194,7 @@ class WatchActivity : Activity() {
             button.visibility = if (button.isEnabled) View.VISIBLE else View.INVISIBLE
             button.contentDescription = if (live) "Остановить запись" else "Начать запись"
             button.background = recordingButtonBackground(live)
+            if (resumed && phase == RecordingService.Phase.IDLE) checkAutomaticUpdate()
         }
     }
 
@@ -194,7 +217,11 @@ class WatchActivity : Activity() {
         super.onResume()
         resumed = true
         main.post(refresh)
-        if (!BuildConfig.DEBUG && !updater.resumePendingInstall()) updater.checkForUpdates()
+        checkAutomaticUpdate()
+    }
+
+    private fun checkAutomaticUpdate() {
+        if (!updater.resumePendingInstall() && !BuildConfig.DEBUG) updater.checkForUpdates()
     }
 
     override fun onPause() {
