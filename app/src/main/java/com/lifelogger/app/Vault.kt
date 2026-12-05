@@ -251,8 +251,8 @@ class Vault(context: Context) {
         } finally { plain.fill(0) }
     }
 
-    /** A stable watch ID makes a retry after an interrupted inbox import harmless. */
-    @Synchronized fun importWatchRecording(id: String, timestamp: Long, audio: InputStream) {
+    /** A stable recording ID makes a retry after an interrupted inbox import harmless. */
+    @Synchronized internal fun importQueuedRecording(id: String, timestamp: Long, audio: InputStream, filename: String, mimeType: String) {
         validId(id)
         val target = AtomicFile(File(dataDirectory(), "$id.entry"))
         if (target.baseFile.exists() || File(target.baseFile.path + ".bak").exists()) {
@@ -261,7 +261,7 @@ class Vault(context: Context) {
             finally { plain.fill(0) }
             return
         }
-        val attachment = addAttachment(audio, "Запись с часов.m4a", "audio/mp4")
+        val attachment = addAttachment(audio, filename, mimeType)
         saveEntry(JournalEntry(id = id, timestamp = timestamp, attachments = listOf(attachment)))
     }
 

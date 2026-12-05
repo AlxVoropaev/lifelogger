@@ -114,14 +114,14 @@ class VaultSmokeTest : Instrumentation() {
             val recordingTime = 1_800_000_000_000L
             val payload = audio + byteArrayOf(99)
             val incoming = payload.inputStream()
-            WatchInbox.stage(watchContext, recordingId, recordingTime, audio.size.toLong(), incoming)
+            AudioInbox.stage(watchContext, recordingId, recordingTime, audio.size.toLong(), incoming)
             check(incoming.read() == 99) { "Watch inbox consumed bytes beyond the recording" }
             val pending = File(watchContext.noBackupFilesDir, "watch-inbox/$recordingId.pending")
             check(!pending.readBytes().toString(Charsets.ISO_8859_1)
                 .contains(audio.copyOfRange(0, 256).toString(Charsets.ISO_8859_1)))
             val truncatedId = UUID.randomUUID()
             check(runCatching {
-                WatchInbox.stage(watchContext, truncatedId, recordingTime, audio.size.toLong(), audio.copyOf(100).inputStream())
+                AudioInbox.stage(watchContext, truncatedId, recordingTime, audio.size.toLong(), audio.copyOf(100).inputStream())
             }.isFailure)
             check(!File(pending.parentFile, "$truncatedId.pending").exists())
             val framed = ByteArrayOutputStream().also { bytes ->
@@ -131,30 +131,43 @@ class VaultSmokeTest : Instrumentation() {
             val cutChannel = DataInputStream(framed.copyOf(framed.size - 1).inputStream())
             val cutHeader = WatchAudioProtocol.readHeader(cutChannel)
             check(runCatching {
-                WatchInbox.stage(
+                AudioInbox.stage(
                     watchContext, cutHeader.id, cutHeader.recordedAt, cutHeader.size,
                     WatchAudioProtocol.payload(cutChannel, cutHeader.size)
                 )
             }.isFailure)
             check(!File(pending.parentFile, "$truncatedId.pending").exists())
             watchVault.unlockWithMaster(master)
-            check(WatchInbox.drain(watchContext, watchVault) == WatchInbox.DrainResult(1, 0))
+            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(1, 0))
             val received = watchVault.entries().single()
             check(received.id == recordingId.toString() && received.timestamp == recordingTime)
             check(watchVault.attachmentToCache(received.attachments.single()).readBytes().contentEquals(audio))
             watchVault.deleteEntry(received.id)
             val duplicate = payload.inputStream()
-            WatchInbox.stage(watchContext, recordingId, recordingTime, audio.size.toLong(), duplicate)
+            AudioInbox.stage(watchContext, recordingId, recordingTime, audio.size.toLong(), duplicate)
             check(duplicate.read() == 99)
-            check(WatchInbox.drain(watchContext, watchVault) == WatchInbox.DrainResult(0, 0))
+            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(0, 0))
             check(watchVault.entries().isEmpty()) { "A retried watch transfer resurrected a deleted entry" }
             val damagedId = UUID.randomUUID()
             val intactId = UUID.randomUUID()
-            WatchInbox.stage(watchContext, damagedId, recordingTime, audio.size.toLong(), audio.inputStream())
-            WatchInbox.stage(watchContext, intactId, recordingTime, audio.size.toLong(), audio.inputStream())
+            AudioInbox.stage(watchContext, damagedId, recordingTime, audio.size.toLong(), audio.inputStream())
+            AudioInbox.stage(watchContext, intactId, recordingTime, audio.size.toLong(), audio.inputStream())
             File(pending.parentFile, "$damagedId.pending").writeBytes(byteArrayOf(0))
-            check(WatchInbox.drain(watchContext, watchVault) == WatchInbox.DrainResult(1, 1))
+            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(1, 1))
             check(watchVault.entries().single().id == intactId.toString())
+            watchVault.lock()
+            val widgetId = UUID.randomUUID()
+            AudioInbox.stage(
+                watchContext, widgetId, recordingTime, audio.size.toLong(), audio.inputStream(), AudioInbox.Source.WIDGET
+            )
+            watchVault.unlockWithMaster(master)
+            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(1, 1))
+            val widgetEntry = checkNotNull(watchVault.readEntry(widgetId.toString()))
+            check(widgetEntry.timestamp == recordingTime)
+            val widgetAudio = widgetEntry.attachments.single()
+            check(widgetAudio.mimeType == "audio/wav" && widgetAudio.name == "Быстрая запись.wav")
+            check(watchVault.attachmentToCache(widgetAudio).readBytes().contentEquals(audio))
+            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(0, 1))
             watchVault.lock()
             restored.lock()
             original.lock()

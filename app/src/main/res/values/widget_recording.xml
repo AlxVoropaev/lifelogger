@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_recording_name">Быстрая запись</string>
+    <string name="widget_recording_description">Запуск и остановка записи аудио с главного экрана</string>
+    <string name="widget_recording_start">Записать</string>
+    <string name="widget_recording_stop">Стоп</string>
+    <string name="widget_recording_saving">Сохраняем…</string>
+    <string name="widget_recording_in_progress">Идёт запись аудио</string>
+    <string name="widget_recording_saved">Аудиозапись сохранена</string>
+    <string name="widget_recording_permission">Для записи разрешите доступ к микрофону</string>
+    <string name="widget_recording_start_failed">Не удалось начать запись. Проверьте доступ к микрофону или остановите текущую запись.</string>
+    <string name="widget_recording_save_failed">Не удалось сохранить аудиозапись</string>
+</resources>

@@ -26,7 +26,7 @@ class WatchAudioListener : WearableListenerService() {
                     response.write(WatchAudioProtocol.READY)
                     response.flush()
                     val header = WatchAudioProtocol.readHeader(input)
-                    WatchInbox.stage(
+                    AudioInbox.stage(
                         this, header.id, header.recordedAt, header.size,
                         WatchAudioProtocol.payload(input, header.size)
                     )

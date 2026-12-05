@@ -22,8 +22,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/** Receives audio while the diary is locked, without persisting plaintext or its vault key. */
-object WatchInbox {
+/** Queues audio from the widget and watch while the diary is locked, without persisting plaintext or its vault key. */
+object AudioInbox {
     const val MAX_AUDIO_BYTES = WatchAudioProtocol.MAX_BYTES
     private val random = SecureRandom()
     private val stageLock = Any()
@@ -31,16 +31,24 @@ object WatchInbox {
     private val main = Handler(Looper.getMainLooper())
     private val magic = "LFLWATCH1".toByteArray(Charsets.US_ASCII)
 
+    enum class Source(val directory: String, val filename: String, val mimeType: String) {
+        WATCH("watch-inbox", "Запись с часов.m4a", "audio/mp4"),
+        WIDGET("widget-inbox", "Быстрая запись.wav", "audio/wav")
+    }
+
     data class DrainResult(val imported: Int, val failed: Int)
 
     fun addListener(listener: () -> Unit) { listeners.add(listener) }
     fun removeListener(listener: () -> Unit) { listeners.remove(listener) }
 
     /** Consumes exactly the advertised length, including retries, and leaves [audio] open. */
-    fun stage(context: Context, id: UUID, recordedAtMillis: Long, expectedSize: Long, audio: InputStream) = synchronized(stageLock) {
+    fun stage(
+        context: Context, id: UUID, recordedAtMillis: Long, expectedSize: Long, audio: InputStream,
+        source: Source = Source.WATCH
+    ) = synchronized(stageLock) {
         require(recordedAtMillis > 0) { "Некорректное время записи" }
         require(expectedSize in 1..MAX_AUDIO_BYTES) { "Недопустимый размер записи" }
-        val root = root(context)
+        val root = root(context, source)
         val target = AtomicFile(File(root, "$id.pending"))
         if (hasReceipt(root, id) || target.baseFile.exists() ||
             File(target.baseFile.path + ".bak").exists()) {
@@ -70,7 +78,7 @@ object WatchInbox {
             encrypted.finish()
             output.fd.sync()
             target.finishWrite(output)
-            check(target.baseFile.isFile) { "Не удалось сохранить запись с часов" }
+            check(target.baseFile.isFile) { "Не удалось сохранить аудиозапись" }
         } catch (error: Exception) {
             target.failWrite(output)
             throw error
@@ -83,7 +91,13 @@ object WatchInbox {
     /** Run on the diary's worker while unlocked. A broken recording does not hide other ones. */
     @Synchronized
     fun drain(context: Context, vault: Vault): DrainResult {
-        val root = root(context)
+        val watch = drain(context, vault, Source.WATCH)
+        val widget = drain(context, vault, Source.WIDGET)
+        return DrainResult(watch.imported + widget.imported, watch.failed + widget.failed)
+    }
+
+    private fun drain(context: Context, vault: Vault, source: Source): DrainResult {
+        val root = root(context, source)
         var imported = 0
         var failed = 0
         val ids = root.listFiles().orEmpty()
@@ -100,21 +114,21 @@ object WatchInbox {
                     open(context, id, pending).use { verified ->
                         val (_, size) = readMetadata(verified)
                         copyExactly(verified, null, size)
-                        require(verified.read() == -1) { "Лишние данные в записи с часов" }
+                        require(verified.read() == -1) { "Лишние данные в аудиозаписи" }
                     }
                     open(context, id, pending).use { input ->
                         val (timestamp, size) = readMetadata(input)
-                        vault.importWatchRecording(id.toString(), timestamp, input)
-                        // importWatchRecording may already have the entry after a previous crash.
+                        vault.importQueuedRecording(id.toString(), timestamp, input, source.filename, source.mimeType)
+                        // importQueuedRecording may already have the entry after a previous crash.
                         copyExactly(input, null, size - input.bytesRead)
-                        require(input.read() == -1) { "Лишние данные в записи с часов" }
+                        require(input.read() == -1) { "Лишние данные в аудиозаписи" }
                     }
                     val marker = receipt.startWrite()
                     try {
                         marker.write(1)
                         marker.fd.sync()
                         receipt.finishWrite(marker)
-                        check(hasReceipt(root, id)) { "Не удалось подтвердить импорт записи с часов" }
+                        check(hasReceipt(root, id)) { "Не удалось подтвердить импорт аудиозаписи" }
                     } catch (error: Exception) {
                         receipt.failWrite(marker)
                         throw error
@@ -129,15 +143,15 @@ object WatchInbox {
         return DrainResult(imported, failed)
     }
 
-    private fun root(context: Context) = File(context.noBackupFilesDir, "watch-inbox").apply {
-        check(mkdirs() || isDirectory) { "Не удалось создать папку для записей с часов" }
+    private fun root(context: Context, source: Source) = File(context.noBackupFilesDir, source.directory).apply {
+        check(mkdirs() || isDirectory) { "Не удалось создать папку для аудиозаписей" }
     }
 
     private fun hasReceipt(root: File, id: UUID): Boolean {
         val receipt = AtomicFile(File(root, "$id.done"))
         if (!receipt.baseFile.exists() && !File(receipt.baseFile.path + ".bak").exists()) return false
         receipt.openRead().use {
-            require(it.read() == 1 && it.read() == -1) { "Повреждено подтверждение записи с часов" }
+            require(it.read() == 1 && it.read() == -1) { "Повреждено подтверждение аудиозаписи" }
         }
         return true
     }
@@ -172,9 +186,9 @@ object WatchInbox {
         try {
             val header = DataInputStream(raw)
             val signature = ByteArray(magic.size).also(header::readFully)
-            require(signature.contentEquals(magic)) { "Неизвестный формат записи с часов" }
+            require(signature.contentEquals(magic)) { "Неизвестный формат аудиозаписи" }
             val wrappedSize = header.readInt()
-            require(wrappedSize == 60) { "Повреждён ключ записи с часов" }
+            require(wrappedSize == 60) { "Повреждён ключ аудиозаписи" }
             val wrapped = ByteArray(wrappedSize).also(header::readFully)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
                 init(Cipher.DECRYPT_MODE, inboxKey(context), GCMParameterSpec(128, wrapped.copyOfRange(0, 12)))
@@ -198,7 +212,7 @@ object WatchInbox {
         val data = DataInputStream(input)
         val timestamp = data.readLong()
         val size = data.readLong()
-        require(timestamp > 0 && size in 1..MAX_AUDIO_BYTES) { "Повреждено описание записи с часов" }
+        require(timestamp > 0 && size in 1..MAX_AUDIO_BYTES) { "Повреждено описание аудиозаписи" }
         input.resetCount()
         return timestamp to size
     }

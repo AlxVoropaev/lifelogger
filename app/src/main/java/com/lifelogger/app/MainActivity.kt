@@ -118,10 +118,10 @@ class MainActivity : Activity() {
     private var lastRecording: File? = null
     private var pendingRetry: Attachment? = null
     private var transcribing = false
-    private var watchInboxPending = false
-    private val watchInboxListener: () -> Unit = {
-        watchInboxPending = true
-        drainWatchInbox()
+    private var audioInboxPending = false
+    private val audioInboxListener: () -> Unit = {
+        audioInboxPending = true
+        drainAudioInbox()
     }
 
     private val backgroundColor by lazy { getColor(R.color.journal_background) }
@@ -142,6 +142,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.setDecorFitsSystemWindows(false)
+        QuickRecordingService.recordingDirectory(this)
         worker.execute {
             File(cacheDir, "vault-playback").deleteRecursively()
             cacheDir.listFiles { file -> file.name.startsWith("journal-recording-") }
@@ -151,17 +152,18 @@ class MainActivity : Activity() {
         needsPinMigration = vault.needsPinMigration()
         audio = JournalAudio(applicationContext)
         updater = ReleaseUpdater(this, BuildConfig.GITHUB_REPOSITORY)
-        WatchInbox.addListener(watchInboxListener)
+        AudioInbox.addListener(audioInboxListener)
         showGate()
     }
 
     override fun onResume() {
         super.onResume()
         foreground = true
+        RecordingWidget.refresh(this)
         handler.removeCallbacks(lockWhilePicking)
         resumeDeviceAuth?.invoke()
         updater.resumePendingInstall()
-        drainWatchInbox()
+        drainAudioInbox()
     }
 
     override fun onStop() {
@@ -183,7 +185,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         clearDevicePrompt()
-        WatchInbox.removeListener(watchInboxListener)
+        AudioInbox.removeListener(audioInboxListener)
         handler.removeCallbacks(lockWhilePicking)
         handler.removeCallbacks(recordingTick)
         stopPlayback()
@@ -404,7 +406,7 @@ class MainActivity : Activity() {
 
     private fun afterUnlock() {
         needsPinMigration = false
-        watchInboxPending = true
+        audioInboxPending = true
         work({
             val saved = vault.readDraft()
             val original = if (saved != null && !saved.fromFeed) {
@@ -419,13 +421,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun drainWatchInbox() {
-        if (!watchInboxPending || busy || !foreground || screen == Screen.LOCK || isDestroyed ||
+    private fun drainAudioInbox() {
+        if (!audioInboxPending || busy || !foreground || screen == Screen.LOCK || isDestroyed ||
             picker != null || secretDialog != null
         ) return
-        watchInboxPending = false
-        work({ WatchInbox.drain(applicationContext, vault) }) { result ->
-            if (result.failed > 0) message("Не удалось прочитать некоторые записи с часов. Они сохранены для повторной попытки.")
+        audioInboxPending = false
+        work({ AudioInbox.drain(applicationContext, vault) }) { result ->
+            if (result.failed > 0) message("Не удалось прочитать некоторые входящие аудиозаписи. Они сохранены для повторной попытки.")
             if (result.imported > 0 && screen == Screen.FEED) showFeed()
         }
     }
@@ -718,6 +720,7 @@ class MainActivity : Activity() {
     @Deprecated("Platform permission callback")
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        RecordingWidget.refresh(this)
         if (code == RETRY_PERMISSION) {
             val attachment = pendingRetry ?: return
             pendingRetry = null
@@ -1224,7 +1227,7 @@ class MainActivity : Activity() {
                     password.text.clear()
                     secretDialog = null
                     if (!submitted) onAbandoned()
-                    drainWatchInbox()
+                    drainAudioInbox()
                 }
             }
     }
@@ -1317,7 +1320,7 @@ class MainActivity : Activity() {
                     onFailure()
                     if (showErrorToast) message(it.message?.take(180) ?: "Не удалось выполнить операцию.")
                 }
-                drainWatchInbox()
+                drainAudioInbox()
             }
             result
         }

@@ -24,7 +24,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 /** Private plaintext drafts exist only until attachment import or close(). */
-class JournalAudio(private val context: Context) : AutoCloseable {
+class JournalAudio(private val context: Context, private val recordingDirectory: File = context.cacheDir) : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val drafts = mutableListOf<File>()
@@ -47,10 +47,11 @@ class JournalAudio(private val context: Context) : AutoCloseable {
     }
 
     /** Requires RECORD_AUDIO permission. Records mono 16 kHz PCM in a WAV container. */
-    fun startRecording() {
+    fun startRecording(onCaptureEnded: () -> Unit = {}) {
         checkMainThread()
         check(!closed) { "Аудиозапись уже закрыта" }
         check(session == null) { "Запись уже идёт" }
+        check(activeCapture == null) { "Остановите текущую запись аудио." }
         check(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             "Разрешите доступ к микрофону"
         }
@@ -67,7 +68,7 @@ class JournalAudio(private val context: Context) : AutoCloseable {
             error("Не удалось открыть микрофон")
         }
         val file = try {
-            File.createTempFile("journal-recording-", ".wav", context.cacheDir)
+            File.createTempFile("journal-recording-", ".wav", recordingDirectory)
         } catch (error: Throwable) {
             recorder.release()
             throw error
@@ -79,10 +80,12 @@ class JournalAudio(private val context: Context) : AutoCloseable {
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Микрофон занят" }
         } catch (error: Throwable) {
             recorder.release()
+            drafts.remove(file)
             file.delete()
             throw error
         }
         session = recording
+        activeCapture = recording
         recording.task = worker.submit {
             try {
                 RandomAccessFile(file, "rw").use { output ->
@@ -107,6 +110,10 @@ class JournalAudio(private val context: Context) : AutoCloseable {
                 recording.running = false
                 runCatching { recorder.stop() }
                 recorder.release()
+                main.post {
+                    if (activeCapture === recording) activeCapture = null
+                    if (session === recording) onCaptureEnded()
+                }
             }
         }
     }
@@ -286,6 +293,7 @@ class JournalAudio(private val context: Context) : AutoCloseable {
     }.array()
 
     private companion object {
+        var activeCapture: Recording? = null // Accessed only on the main thread.
         const val SAMPLE_RATE = 16_000
         // Keeps a recording below the vault's per-attachment memory budget (~17 minutes).
         const val MAX_RECORDING_BYTES = 32 * 1024 * 1024
