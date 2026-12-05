@@ -8,3 +8,5 @@ local.properties
 *.keystore
 *.lifelog
 .DS_Store
+
+.venv-qr/

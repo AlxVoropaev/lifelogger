@@ -50,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var page: LinearLayout
     private lateinit var content: LinearLayout
     private val preferences by lazy { getSharedPreferences("journal-ui", MODE_PRIVATE) }
+    private val polza by lazy { PolzaSettings(applicationContext) }
     private val locale = Locale.forLanguageTag("ru-RU")
     private val dayFormat = DateTimeFormatter.ofPattern("d MMMM", locale)
     private val weekdayFormat = DateTimeFormatter.ofPattern("EEEE, yyyy", locale)
@@ -444,12 +445,13 @@ class MainActivity : Activity() {
             val current = captureDraft() ?: run { file?.delete(); return@work }
             draft = current.copy(attachments = current.attachments + attachment)
             renderEditor()
-            if (transcribe && file != null && audio.supportsTranscription) {
+            if (transcribe && file != null && (polza.connected || audio.supportsTranscription)) {
                 importing = false
                 transcribing = true
-                statusText?.text = "Распознаём речь на устройстве…"
+                val online = polza.connected
+                statusText?.text = if (online) "Распознаём речь через Polza.ai…" else "Распознаём речь на устройстве…"
                 val expected = generation
-                audio.transcribe(file) { result ->
+                val completed: (Result<String>) -> Unit = { result ->
                     file.delete()
                     if (generation == expected && screen == Screen.EDITOR && draft?.id == current.id) {
                         transcribing = false
@@ -460,6 +462,7 @@ class MainActivity : Activity() {
                         }.onFailure { statusText?.text = it.message ?: "Можно ввести расшифровку вручную." }
                     }
                 }
+                if (online) audio.transcribeOnline(file, polza, completed) else audio.transcribe(file, completed)
             } else {
                 file?.delete()
                 importing = false
@@ -531,6 +534,28 @@ class MainActivity : Activity() {
         layout(Screen.SETTINGS)
         add(button("‹ Лента") { showFeed() }, 10)
         add(text("Настройки", 41, INK, serif = true), 24)
+        val speech = card()
+        speech.addView(text("Распознавание речи", 26, INK, serif = true))
+        speech.addView(text(if (polza.connected) "Новые голосовые записи отправляются в Polza.ai для расшифровки GPT-4o Mini Transcribe."
+            else "На устройстве. Для GPT-4o Mini Transcribe отсканируйте QR-код ключа с компьютера.", 15, MUTED))
+        speech.addView(button(if (polza.connected) "Заменить ключ по QR" else "Подключить по QR") {
+            if (busy) return@button
+            AlertDialog.Builder(this).setTitle("Подключить Polza.ai?")
+                .setMessage("После сканирования новые записи с микрофона будут автоматически отправляться в Polza.ai. Распознавание оплачивается с вашего аккаунта.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Сканировать") { _, _ ->
+                    picker = POLZA_QR
+                    val options = com.journeyapps.barcodescanner.ScanOptions()
+                        .setDesiredBarcodeFormats("QR_CODE").setBeepEnabled(false)
+                        .setCaptureActivity(KeyScanner::class.java)
+                        .setPrompt("Наведите камеру на QR-код с компьютера")
+                    startActivityForResult(options.createScanIntent(this), POLZA_QR)
+                }.show()
+        })
+        if (polza.connected) speech.addView(button("Отключить и удалить ключ") {
+            work({ polza.disconnect() }) { showSettings() }
+        })
+        add(speech, 12)
         val backups = card()
         backups.addView(text("Резервная копия", 26, INK, serif = true))
         val last = preferences.getLong("export_time", 0)
@@ -575,8 +600,13 @@ class MainActivity : Activity() {
         super.onActivityResult(code, result, data)
         if (picker != code) return
         picker = null
-        val uri = data?.data ?: return
         if (result != RESULT_OK) return
+        if (code == POLZA_QR && screen == Screen.SETTINGS) {
+            val payload = data?.getStringExtra("SCAN_RESULT") ?: return
+            work({ polza.connect(payload) }) { showSettings() }
+            return
+        }
+        val uri = data?.data ?: return
         when (code) {
             EXPORT -> if (screen == Screen.SETTINGS) askForMaster { password, _ ->
                 work({
@@ -789,6 +819,7 @@ class MainActivity : Activity() {
     private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS }
 
     private companion object {
+        const val POLZA_QR = 15
         const val EXPORT = 10
         const val RESTORE = 11
         const val IMAGE = 12

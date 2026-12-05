@@ -32,6 +32,7 @@ class JournalAudio(private val context: Context) : AutoCloseable {
     private var recognizer: SpeechRecognizer? = null
     private var recognitionPipe: Array<ParcelFileDescriptor>? = null
     private var recognitionCallback: ((Result<String>) -> Unit)? = null
+    private var upload: java.net.HttpURLConnection? = null
     private var recognitionTimeout: Runnable? = null
     private var closed = false
 
@@ -219,12 +220,31 @@ class JournalAudio(private val context: Context) : AutoCloseable {
         }
     }
 
+    internal fun transcribeOnline(file: File, settings: PolzaSettings, onResult: (Result<String>) -> Unit) {
+        checkMainThread()
+        val connection = polzaConnection()
+        upload = connection
+        recognitionCallback = onResult
+        worker.execute {
+            val result = runCatching { transcribeWithPolza(connection, settings.key(), file) }
+            connection.disconnect()
+            main.post {
+                if (upload === connection) {
+                    upload = null
+                    finishRecognition(result)
+                }
+            }
+        }
+    }
+
     fun cancelTranscription() {
         checkMainThread()
         finishRecognition(Result.failure(IllegalStateException("Распознавание отменено")))
     }
 
     private fun finishRecognition(result: Result<String>) {
+        upload?.disconnect()
+        upload = null
         val callback = recognitionCallback
         recognitionCallback = null
         recognitionTimeout?.let { main.removeCallbacks(it) }
