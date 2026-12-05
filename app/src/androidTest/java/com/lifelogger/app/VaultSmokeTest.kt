@@ -39,7 +39,7 @@ class VaultSmokeTest : Instrumentation() {
         val result = runCatching { checkRecovery() }
         val report = Bundle().apply {
             putString("stream", result.exceptionOrNull()?.stackTraceToString()
-                ?: "Vault smoke passed: staged recovery, damaged-record isolation, encrypted drafts, watch and widget inboxes, queued transcripts, failed writes, encrypted capture retry, MP3 conversion and migration, MP3 backup restore, and media seeks.\n")
+                ?: "Vault smoke passed: staged recovery, damaged-record isolation, encrypted drafts, watch and widget inboxes, queued transcripts, failed writes, encrypted capture retry, MP3 conversion and migration, MP3 backup restore, media seeks, and waveform from decoded samples.\n")
         }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, report)
     }
@@ -314,6 +314,11 @@ class VaultSmokeTest : Instrumentation() {
             val mp3Restored = vault("mp3-restored")
             mp3Restored.restoreBackups(mp3Backups, master, binding())
             check(mp3Restored.readEntry(first.id) == migrated)
+            mp3Restored.attachmentSource(newAudio).use { source ->
+                val waveform = AudioWaveform.read(source) {}
+                check(waveform.peaks.size in 10..40 && waveform.peaks.max() > 1_000)
+                check(waveform.seconds in 0..2) { "Unexpected waveform duration: ${waveform.seconds}" }
+            }
             mp3Restored.attachmentSource(newAudio).use { source -> Mp3Import(source).use { check(it.isMp3) } }
             mp3Restored.attachmentSource(newAudio).use { source ->
                 val player = MediaPlayer()

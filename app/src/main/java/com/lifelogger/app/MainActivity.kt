@@ -47,6 +47,7 @@ import com.lifelogger.update.ReleaseUpdater
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -94,8 +95,10 @@ class MainActivity : Activity() {
     private var needsPinMigration = false
     private var locking = false
     private var bodyInput: EditText? = null
-    private var transcriptInput: EditText? = null
-    private var recorderButton: ImageButton? = null
+    private var transcriptView: TextView? = null
+    private var recordingStop: Button? = null
+    private val waveformWorker = Executors.newSingleThreadExecutor()
+    private val waveformJobs = mutableListOf<Future<*>>()
     private var recordTimer: TextView? = null
     private val recordingTick = object : Runnable {
         private var startedAt = 0L
@@ -106,7 +109,7 @@ class MainActivity : Activity() {
         }
 
         override fun run() {
-            if (!audio.isRecording || screen != Screen.EDITOR) return
+            if (!audio.isRecording || screen != Screen.RECORD) return
             val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000
             recordTimer?.text = String.format(locale, "%02d:%02d", seconds / 60, seconds % 60)
             handler.postDelayed(this, 250)
@@ -215,6 +218,7 @@ class MainActivity : Activity() {
         cancelDocumentTransfer()
         restoreSelection.forEach { it.delete() }
         AudioInbox.removeListener(audioInboxListener)
+        waveformWorker.shutdownNow()
         handler.removeCallbacks(lockWhilePicking)
         handler.removeCallbacks(recordingTick)
         stopPlayback()
@@ -235,6 +239,7 @@ class MainActivity : Activity() {
         if (busy) return
         when (screen) {
             Screen.EDITOR -> confirmDiscard()
+            Screen.RECORD -> stopRecording()
             Screen.SETTINGS, Screen.ENTRY -> showFeed()
             Screen.SPEECH -> showSettings()
             Screen.BACKUP -> showSettings()
@@ -249,8 +254,10 @@ class MainActivity : Activity() {
         if (screen == Screen.EDITOR && newScreen != Screen.EDITOR) inboxTranscriptionPending = true
         screen = newScreen
         bodyInput = null
-        transcriptInput = null
-        recorderButton = null
+        transcriptView = null
+        recordingStop = null
+        waveformJobs.forEach { it.cancel(true) }
+        waveformJobs.clear()
         recordTimer = null
         audioQueueCount = null
         handler.removeCallbacks(recordingTick)
@@ -490,7 +497,7 @@ class MainActivity : Activity() {
     }
 
     private fun drainAudioInbox() {
-        if (busy || !foreground || screen == Screen.LOCK || isDestroyed ||
+        if (busy || !foreground || screen == Screen.LOCK || screen == Screen.RECORD || isDestroyed ||
             picker != null || secretDialog != null
         ) return
         if (audioInboxPending) {
@@ -510,7 +517,7 @@ class MainActivity : Activity() {
     }
 
     private fun processInboxTranscription() {
-        val editingId = draft?.id.takeIf { screen == Screen.EDITOR }
+        val editingId = draft?.id
         val completed = inboxTranscript
         if (completed != null) {
             if (completed.job.entryId != editingId) saveInboxTranscript(completed)
@@ -579,7 +586,14 @@ class MainActivity : Activity() {
         val feed = scroll
         addBar("Lifelogger", showBrand = true,
             action = iconButton(R.drawable.ic_journal_settings, "Настройки") { showSettings() })
-        addFooter(button("+  Новая запись", true) { openEditor(JournalEntry(), fromFeed = true) })
+        addFooter(row().apply {
+            addView(button("+  Новая запись", true) { openEditor(JournalEntry(), fromFeed = true) },
+                LinearLayout.LayoutParams(0, -2, 1f))
+            addView(iconButton(R.drawable.ic_journal_mic, "Быстрая голосовая заметка", outlined = true) {
+                openEditor(JournalEntry(), fromFeed = true)
+                requestRecording()
+            }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+        })
         work({ vault.readEntries() }) { result ->
             if (screen != Screen.FEED || scroll !== feed) return@work
             val missing = result.corruptEntryCount
@@ -593,8 +607,31 @@ class MainActivity : Activity() {
             }
             val groups = entries.sortedByDescending { it.timestamp }
                 .groupBy { Instant.ofEpochMilli(it.timestamp).atZone(ZoneId.systemDefault()).toLocalDate() }
+            var month: YearMonth? = null
+            val monthFormat = DateTimeFormatter.ofPattern("LLLL", locale)
+            val weekdayFormat = DateTimeFormatter.ofPattern("EEEE", locale)
+            val today = LocalDate.now()
             for ((day, values) in groups) {
-                add(heading(dayName(day), 19), 8)
+                val entryMonth = YearMonth.from(day)
+                if (month != entryMonth) {
+                    month = entryMonth
+                    add(label("Личный дневник · ${day.year}"), 4)
+                    add(display(day.format(monthFormat).replaceFirstChar { it.uppercase(locale) }, 32), 16)
+                }
+                val weekday = day.format(weekdayFormat)
+                val dayLabel = when (day) {
+                    today -> "Сегодня, $weekday"
+                    today.minusDays(1) -> "Вчера, $weekday"
+                    else -> weekday.replaceFirstChar { it.uppercase(locale) }
+                }
+                add(row().apply {
+                    isAccessibilityHeading = true
+                    contentDescription = "${day.format(fullDateFormat)}, $dayLabel"
+                    addView(display(day.dayOfMonth.toString(), 23))
+                    addView(text(dayLabel, 14, mutedColor), LinearLayout.LayoutParams(-2, -2).apply {
+                        marginStart = dp(10)
+                    })
+                }, 6)
                 for (entry in values) {
                     add(divider(), height = dp(1))
                     val tile = row().apply {
@@ -607,13 +644,12 @@ class MainActivity : Activity() {
                     }
                     tile.addView(label(time(entry)), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(12) })
                     val summary = column()
-                    val excerpt = text(entry.text.ifBlank { entry.transcript.ifBlank { attachmentSummary(entry) } },
-                        16, textColor)
-                    excerpt.maxLines = 4
-                    excerpt.ellipsize = android.text.TextUtils.TruncateAt.END
-                    summary.addView(excerpt)
-                    if (entry.attachments.isNotEmpty() && (entry.text.isNotBlank() || entry.transcript.isNotBlank())) {
-                        summary.addView(text(attachmentSummary(entry), 13, mutedColor))
+                    val excerpt = entry.text.ifBlank { entry.transcript }
+                    if (excerpt.isNotBlank()) summary.addView(text(feedExcerpt(excerpt), 16, textColor))
+                    if (entry.attachments.isNotEmpty()) {
+                        summary.addView(attachmentIcons(entry), LinearLayout.LayoutParams(-1, -2).apply {
+                            if (excerpt.isNotBlank()) topMargin = dp(5)
+                        })
                     }
                     tile.addView(summary, LinearLayout.LayoutParams(0, -2, 1f))
                     add(tile)
@@ -667,7 +703,6 @@ class MainActivity : Activity() {
             add(heading("Расшифровка", 19), 6)
             add(text(entry.transcript, 16, textColor).apply { setTextIsSelectable(true) }, 18)
         }
-        addTranscriptionAvailability(entry)
         addFooter(button("Редактировать", true) { openEditor(entry, fromFeed = false) })
     }
 
@@ -688,21 +723,23 @@ class MainActivity : Activity() {
         val date = Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
         add(label(date.format(DateTimeFormatter.ofPattern("d MMMM · EEEE", locale))), 4)
         add(display(if (returnToFeed) "Новая запись" else "Редактирование", 24), 12)
-        add(heading("Вложения", 18), 8)
+        bodyInput = field("Что хочется запомнить?", multiline = true).apply {
+            minLines = 7
+            minHeight = dp(184)
+            setText(entry.text)
+        }
+        addLabeledField("Текст записи", requireNotNull(bodyInput), 12)
         val tools = row()
         addTool(tools, iconButton(R.drawable.ic_journal_photo, "Добавить фото", outlined = true) {
             captureDraft()
             launchPicker(IMAGE, "image/*")
         })
-        recorderButton = iconButton(R.drawable.ic_journal_mic, "Записать аудио", outlined = true) { toggleRecording() }
-        addTool(tools, requireNotNull(recorderButton))
+        addTool(tools, iconButton(R.drawable.ic_journal_mic, "Записать аудио", outlined = true, click = ::requestRecording))
         addTool(tools, iconButton(R.drawable.ic_journal_clip, "Добавить аудиофайл", outlined = true) {
             captureDraft()
             launchPicker(AUDIO, "audio/*")
         })
         add(tools, 8)
-        recordTimer = heading("", 28).apply { visibility = View.GONE }
-        add(requireNotNull(recordTimer))
         statusText = text("", 14, mutedColor).apply {
             visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -723,23 +760,13 @@ class MainActivity : Activity() {
             add(item, 6)
             addRetryButton(attachment, entry)
         }
-        bodyInput = field("Что хочется запомнить?", multiline = true).apply {
-            minLines = 7
-            minHeight = dp(184)
-            setText(entry.text)
+        transcriptView = text(entry.transcript, 16, textColor).apply { setTextIsSelectable(true) }
+        val transcriptSection = column().apply {
+            visibility = if (entry.transcript.isBlank()) View.GONE else View.VISIBLE
+            addView(heading("Расшифровка", 19), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+            addView(requireNotNull(transcriptView))
         }
-        addLabeledField("Текст записи", requireNotNull(bodyInput), 12)
-        transcriptInput = field("Можно добавить вручную", multiline = true).apply {
-            minLines = 2
-            visibility = if (entry.transcript.isNotBlank()) View.VISIBLE else View.GONE
-            setText(entry.transcript)
-        }
-        val transcript = requireNotNull(transcriptInput)
-        add(button("Расшифровка") {
-            transcript.visibility = if (transcript.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }, 8)
-        addLabeledField("Текст расшифровки", transcript, 10, showLabel = false)
-        addTranscriptionAvailability(entry)
+        add(transcriptSection, 12)
         addFooter(button("Сохранить", true) {
             if (audio.isRecording || importing) {
                 updateEditorStatus("Остановите запись и дождитесь сохранения аудио.")
@@ -785,10 +812,7 @@ class MainActivity : Activity() {
 
     private fun captureDraft(): JournalEntry? {
         val entry = draft ?: return null
-        return entry.copy(
-            text = bodyInput?.text?.toString() ?: entry.text,
-            transcript = transcriptInput?.text?.toString() ?: entry.transcript
-        ).also { draft = it }
+        return entry.copy(text = bodyInput?.text?.toString() ?: entry.text).also { draft = it }
     }
 
     private fun captureDraftCheckpoint(): JournalDraft? = captureDraft()?.let { entry ->
@@ -824,37 +848,49 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun toggleRecording() {
-        if (busy || importing) return
+    private fun requestRecording() {
+        if (busy || importing || audio.isRecording) return
         if (transcribing) {
             message("Дождитесь окончания распознавания.")
             return
         }
-        if (!audio.isRecording) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
-                return
-            }
-            startRecording()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
             return
         }
+        startRecording()
+    }
+
+    private fun stopRecording() {
+        if (busy || importing || !audio.isRecording) return
         handler.removeCallbacks(recordingTick)
-        recorderButton?.isEnabled = false
+        recordingStop?.isEnabled = false
         updateEditorStatus("Сохраняем аудио…")
         importMedia(RECORDING_NAME, RECORDING_MIME, audio.finishRecording(), captured = true)
     }
 
     private fun startRecording() {
-        val entry = draft ?: return
+        val entry = captureDraft() ?: return
         val id = "${UUID.randomUUID()}_${System.currentTimeMillis()}_${entry.id}"
-        runCatching { audio.startRecording(id) }
+        runCatching { audio.startRecording(id, ::stopRecording) }
             .onSuccess {
+                (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                    .hideSoftInputFromWindow(page.windowToken, 0)
                 stopPlayback()
-                recorderButton?.setImageResource(R.drawable.ic_journal_stop)
-                recorderButton?.imageTintList = ColorStateList.valueOf(dangerColor)
-                recorderButton?.contentDescription = "Остановить запись"
-                recordTimer?.visibility = View.VISIBLE
-                updateEditorStatus(if (polza.connected) "Идёт запись · распознавание через Polza.ai" else "Идёт запись")
+                layout(Screen.RECORD)
+                addBar("Голосовая заметка", ::stopRecording)
+                add(display("Запись звука", 32), 16)
+                add(heading("Идёт запись", 16), 6)
+                recordTimer = display("00:00", 44)
+                add(requireNotNull(recordTimer), 16)
+                statusText = text("", 14, mutedColor).apply {
+                    accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                }
+                add(requireNotNull(statusText), 8)
+                recordingStop = button("Остановить", true, ::stopRecording).apply {
+                    backgroundTintList = ColorStateList.valueOf(dangerColor)
+                }
+                addFooter(requireNotNull(recordingStop))
                 recordingTick.start()
             }
             .onFailure { updateEditorStatus(it.message ?: "Микрофон недоступен.") }
@@ -889,13 +925,7 @@ class MainActivity : Activity() {
         }, onFailure = {
             draftImport = null
             importing = false
-            recorderButton?.apply {
-                isEnabled = true
-                setImageResource(R.drawable.ic_journal_mic)
-                imageTintList = ColorStateList.valueOf(textColor)
-                contentDescription = "Записать аудио"
-            }
-            recordTimer?.visibility = View.GONE
+            if (captured) renderEditor()
             updateEditorStatus("Не удалось сохранить вложение. Попробуйте ещё раз.")
         }) { (attachment, recording) ->
             draftImport = null
@@ -911,7 +941,7 @@ class MainActivity : Activity() {
             if (recording != null && polza.connected) {
                 recognize(attachment, current.id, retry = false)
             } else if (recording != null) {
-                updateEditorStatus("Аудио в черновике. Расшифровку можно ввести вручную.")
+                updateEditorStatus("Аудио в черновике.")
             }
         }
     }
@@ -920,14 +950,6 @@ class MainActivity : Activity() {
         val id = file.name.substringBefore('_')
         if (file.extension == "mp3") vault.addAttachment(it, RECORDING_NAME, RECORDING_MIME, id)
         else vault.addAudioAttachment(it, RECORDING_NAME, id)
-    }
-
-    private fun addTranscriptionAvailability(entry: JournalEntry) {
-        if (entry.attachments.none { it.mimeType.startsWith("audio/") } || polza.connected) return
-        add(text(
-            "Введите расшифровку вручную или подключите Polza.ai в настройках.",
-            14, mutedColor
-        ), 12)
     }
 
     private fun addRetryButton(attachment: Attachment, entry: JournalEntry) {
@@ -957,22 +979,22 @@ class MainActivity : Activity() {
             if (generation == expected && screen == Screen.EDITOR && draft?.id == entryId) {
                 transcribing = false
                 result.onSuccess { recognized ->
-                    val field = transcriptInput ?: return@onSuccess
                     updateEditorStatus("Расшифровка готова")
-                    field.visibility = View.VISIBLE
-                    if (retry && field.text.isNotBlank()) {
+                    val previous = draft?.transcript.orEmpty()
+                    val appended = if (previous.isBlank()) recognized else "$previous\n\n$recognized"
+                    if (retry && previous.isNotBlank()) {
                         preview = AlertDialog.Builder(this).setTitle("Новая расшифровка")
                             .setMessage(recognized)
                             .setNeutralButton("Отмена", null)
-                            .setNegativeButton("Добавить") { _, _ -> field.append("\n\n$recognized") }
-                            .setPositiveButton("Заменить весь текст") { _, _ -> field.setText(recognized) }
+                            .setNegativeButton("Добавить") { _, _ -> setDraftTranscript(appended) }
+                            .setPositiveButton("Заменить весь текст") { _, _ -> setDraftTranscript(recognized) }
                             .show()
                         preview?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                     } else {
-                        field.append(if (field.text.isEmpty()) recognized else "\n\n$recognized")
+                        setDraftTranscript(appended)
                     }
                 }.onFailure {
-                    updateEditorStatus("Аудио в черновике. Не удалось распознать речь. Повторите попытку или введите текст вручную.")
+                    updateEditorStatus("Аудио в черновике. Не удалось распознать речь. Можно повторить распознавание.")
                 }
                 finishDraftTranscription(attachment)
             }
@@ -981,6 +1003,14 @@ class MainActivity : Activity() {
             audio.transcribeOnline(polza, attachment, { vault.openAttachment(attachment) }, completed)
         } catch (e: Exception) {
             completed(Result.failure(e))
+        }
+    }
+
+    private fun setDraftTranscript(value: String) {
+        draft = draft?.copy(transcript = value)
+        transcriptView?.let { view ->
+            view.text = value
+            (view.parent as View).visibility = View.VISIBLE
         }
     }
 
@@ -1072,9 +1102,35 @@ class MainActivity : Activity() {
             if (!audio.isRecording && !importing) togglePlayback(attachment, control, status)
         }
         stylePlaybackButton(control, false)
+        val waveform = WaveformView(this, primaryColor).apply {
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val duration = text("", 13, mutedColor).apply { visibility = View.GONE }
         val description = column().apply {
             addView(text(attachment.name.substringBeforeLast('.'), 15, textColor))
+            addView(waveform, LinearLayout.LayoutParams(-1, dp(26)))
+            addView(duration)
             addView(status)
+        }
+        val parent = content
+        val checkSession = sessionCheck()
+        waveformJobs += waveformWorker.submit {
+            val result = runCatching {
+                val checkActive = {
+                    check(!Thread.currentThread().isInterrupted)
+                    checkSession()
+                }
+                checkActive()
+                vault.attachmentSource(attachment).use { AudioWaveform.read(it, checkActive) }
+            }.getOrNull()
+            if (result != null && result.peaks.isNotEmpty()) handler.post {
+                if (content !== parent || isDestroyed) return@post
+                waveform.show(result)
+                waveform.visibility = View.VISIBLE
+                duration.text = String.format(locale, "%d:%02d", result.seconds / 60, result.seconds % 60)
+                duration.visibility = View.VISIBLE
+            }
         }
         return row().apply {
             background = rounded(secondarySurfaceColor, 14)
@@ -1282,7 +1338,7 @@ class MainActivity : Activity() {
                 work({ polza.disconnect() }) { showSpeech() }
             })
         } else {
-            add(info("Polza.ai не подключён", "Аудио сохраняется в дневнике. Расшифровку можно ввести вручную."), 16)
+            add(info("Polza.ai не подключён", "Аудио сохраняется в дневнике без автоматической расшифровки."), 16)
             addFooter(button("Настроить Polza.ai", true) { askPolzaConsent() })
         }
     }
@@ -1632,19 +1688,23 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun attachmentSummary(entry: JournalEntry): String {
-        val photos = entry.attachments.count { it.mimeType.startsWith("image/") }
-        val audios = entry.attachments.size - photos
-        return listOfNotNull("Фото · $photos".takeIf { photos > 0 },
-            "Аудио · $audios".takeIf { audios > 0 }).joinToString("   ")
+    private fun feedExcerpt(value: String): String {
+        if (value.codePointCount(0, value.length) <= 1000) return value
+        return value.substring(0, value.offsetByCodePoints(0, 1000)) + "…"
     }
 
-    private fun dayName(day: LocalDate): String {
-        val today = LocalDate.now()
-        return when (day) {
-            today -> "Сегодня, ${day.format(dayFormat)}"
-            today.minusDays(1) -> "Вчера, ${day.format(dayFormat)}"
-            else -> day.format(fullDateFormat)
+    private fun attachmentIcons(entry: JournalEntry): View = row().apply {
+        val photos = entry.attachments.count { it.mimeType.startsWith("image/") }
+        val sounds = entry.attachments.size - photos
+        listOf(
+            Triple(photos, R.drawable.ic_journal_photo, "Фото"),
+            Triple(sounds, R.drawable.ic_journal_mic, "Аудио")
+        ).filter { it.first > 0 }.forEach { (count, resource, label) ->
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(resource)
+                imageTintList = ColorStateList.valueOf(mutedColor)
+                contentDescription = "$label: $count"
+            }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) })
         }
     }
 
@@ -1839,7 +1899,7 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
-    private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS, BACKUP, SPEECH, RESTORE }
+    private enum class Screen { LOCK, FEED, ENTRY, EDITOR, RECORD, SETTINGS, BACKUP, SPEECH, RESTORE }
 
     private data class StagedDocument(val file: File, val name: String, val mimeType: String?)
     private data class ImportedMedia(val attachment: Attachment, val recording: File?)
