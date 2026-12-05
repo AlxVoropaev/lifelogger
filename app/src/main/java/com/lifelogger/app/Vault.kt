@@ -190,13 +190,25 @@ class Vault(context: Context) {
             .mapNotNull { id ->
                 try {
                     validId(id)
-                    val encoded = readAtomic(AtomicFile(File(folder, "$id.entry")), MAX_ENTRY_BYTES + 128)
-                    val plain = decryptSmall(encoded, currentKey(), "entry:$id")
-                    try { parseEntry(JSONObject(String(plain, Charsets.UTF_8))).also { require(it.id == id) } }
-                    finally { plain.fill(0) }
+                    readEntryFile(AtomicFile(File(folder, "$id.entry")), id)
                 } catch (_: Exception) { corrupt++; null }
             }.sortedByDescending { it.timestamp }
         return VaultReadResult(result, corrupt)
+    }
+
+    @Synchronized internal fun readEntry(id: String): JournalEntry? {
+        validId(id)
+        val target = AtomicFile(File(dataDirectory(), "$id.entry"))
+        if (!target.baseFile.exists() && !File(target.baseFile.path + ".bak").exists()) return null
+        return readEntryFile(target, id)
+    }
+
+    private fun readEntryFile(target: AtomicFile, id: String): JournalEntry {
+        val encoded = readAtomic(target, MAX_ENTRY_BYTES + 128)
+        val plain = decryptSmall(encoded, currentKey(), "entry:$id")
+        try {
+            return parseEntry(JSONObject(String(plain, Charsets.UTF_8))).also { require(it.id == id) }
+        } finally { plain.fill(0) }
     }
 
     @Synchronized fun saveEntry(entry: JournalEntry) {

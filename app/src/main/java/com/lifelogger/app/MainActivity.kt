@@ -62,11 +62,12 @@ class MainActivity : Activity() {
     private val polza by lazy { PolzaSettings(applicationContext) }
     private val locale = Locale.forLanguageTag("ru-RU")
     private val dayFormat = DateTimeFormatter.ofPattern("d MMMM", locale)
-    private val weekdayFormat = DateTimeFormatter.ofPattern("EEEE, yyyy", locale)
+    private val fullDateFormat = DateTimeFormatter.ofPattern("d MMMM yyyy", locale)
     private val timeFormat = DateTimeFormatter.ofPattern("HH:mm", locale)
     private var screen = Screen.LOCK
     private var draft: JournalEntry? = null
     private var returnToFeed = false
+    private var editorOriginal: JournalEntry? = null
     private var draftImport: Future<Result<ImportedMedia>>? = null
     private var draftCompletion: Future<Result<Unit>>? = null
     private var draftSaveError: String? = null
@@ -226,16 +227,30 @@ class MainActivity : Activity() {
         val confirmation = field("Повторите мастер-пароль", secret = true)
         add(master, 12)
         add(confirmation, 18)
+        val validationError = text("", 14, textColor).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        add(validationError, 12)
         add(button("Создать дневник", true) {
-            val password = takeSecret(master)
-            val repeated = takeSecret(confirmation)
-            val matches = password.contentEquals(repeated)
-            wipe(repeated)
-            if (!matches || password.size !in 12..1024) {
-                wipe(password)
-                message(if (!matches) "Мастер-пароли не совпадают." else "Мастер-пароль должен содержать от 12 до 1024 символов.")
+            if (master.length() !in 12..1024) {
+                validationError.text = "Введите мастер-пароль длиной от 12 до 1024 символов."
+                validationError.visibility = View.VISIBLE
+                master.requestFocus()
                 return@button
             }
+            val matches = master.length() == confirmation.length() &&
+                master.text.indices.all { master.text[it] == confirmation.text[it] }
+            if (!matches) {
+                validationError.text = "Мастер-пароли не совпадают. Исправьте повторный ввод."
+                validationError.visibility = View.VISIBLE
+                confirmation.requestFocus()
+                return@button
+            }
+            validationError.text = ""
+            validationError.visibility = View.GONE
+            val password = takeSecret(master)
+            confirmation.text.clear()
             authenticateDevice(binding = true, secret = password) { cipher -> vault.setup(password, cipher) }
         }, 12)
         add(button("Восстановить из копии") { launchPicker(RESTORE, "application/octet-stream") })
@@ -331,8 +346,14 @@ class MainActivity : Activity() {
     private fun afterUnlock() {
         needsPinMigration = false
         watchInboxPending = true
-        work({ vault.readDraft() }, onFailure = { showFeed() }) { saved ->
-            if (saved == null) showFeed() else openEditor(saved.entry, saved.fromFeed)
+        work({
+            val saved = vault.readDraft()
+            val original = if (saved != null && !saved.fromFeed) {
+                runCatching { vault.readEntry(saved.entry.id) }.getOrNull()
+            } else null
+            saved to original
+        }, onFailure = { showFeed() }) { (saved, original) ->
+            if (saved == null) showFeed() else openEditor(saved.entry, saved.fromFeed, original)
             draftSaveError?.let(::message)
             draftSaveError = null
             if (!BuildConfig.DEBUG && foreground) updater.checkForUpdates()
@@ -340,7 +361,9 @@ class MainActivity : Activity() {
     }
 
     private fun drainWatchInbox() {
-        if (!watchInboxPending || busy || !foreground || screen == Screen.LOCK || isDestroyed) return
+        if (!watchInboxPending || busy || !foreground || screen == Screen.LOCK || isDestroyed ||
+            picker != null || secretDialog != null
+        ) return
         watchInboxPending = false
         work({ WatchInbox.drain(applicationContext, vault) }) { result ->
             if (result.failed > 0) message("Не удалось прочитать некоторые записи с часов. Они сохранены для повторной попытки.")
@@ -363,22 +386,16 @@ class MainActivity : Activity() {
             }
             val entries = result.entries
             if (entries.isEmpty()) {
-                val empty = card()
-                empty.addView(heading("Первая страница", 24))
-                empty.addView(text("Запишите, что хочется запомнить о сегодняшнем дне.", 16, mutedColor))
-                add(empty, 12)
+                add(text("Записей пока нет", 16, mutedColor))
                 return@work
             }
             if (System.currentTimeMillis() - preferences.getLong("export_time", 0) > 7 * 86_400_000L) {
-                add(button("Сделать резервную копию") { showSettings() }, 20)
+                add(button("Сделать резервную копию") { launchPicker(EXPORT, "application/octet-stream") }, 20)
             }
             val groups = entries.sortedByDescending { it.timestamp }
                 .groupBy { Instant.ofEpochMilli(it.timestamp).atZone(ZoneId.systemDefault()).toLocalDate() }
             for ((day, values) in groups) {
-                val header = column()
-                header.addView(heading(dayName(day), 24))
-                header.addView(text(day.format(weekdayFormat).replaceFirstChar { it.uppercase(locale) }, 14, mutedColor))
-                add(header, 10)
+                add(heading(dayName(day), 24), 10)
                 for (entry in values) {
                     val tile = card(clickable = true)
                     tile.addView(label(time(entry)))
@@ -404,7 +421,7 @@ class MainActivity : Activity() {
         layout(Screen.ENTRY)
         add(button("‹ Лента") { showFeed() }, 12, width = LinearLayout.LayoutParams.WRAP_CONTENT)
         val date = Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
-        add(heading(dayName(date), 34), 4)
+        add(heading(date.format(fullDateFormat), 34), 4)
         add(text(time(entry), 14, mutedColor), 18)
         if (entry.text.isNotBlank()) add(text(entry.text, 20, textColor).apply {
             setTextIsSelectable(true)
@@ -413,6 +430,7 @@ class MainActivity : Activity() {
             add(label("Расшифровка"), 6)
             add(text(entry.transcript, 16, textColor).apply { setTextIsSelectable(true) }, 18)
         }
+        addTranscriptionAvailability(entry)
         entry.attachments.forEach { attachment ->
             add(button(attachment.name) { showAttachment(attachment) }, 8)
             addRetryButton(attachment, entry)
@@ -428,9 +446,10 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun openEditor(entry: JournalEntry, fromFeed: Boolean) {
+    private fun openEditor(entry: JournalEntry, fromFeed: Boolean, original: JournalEntry? = entry) {
         draft = entry
         returnToFeed = fromFeed
+        editorOriginal = if (fromFeed) null else original
         draftCompletion = null
         renderEditor()
     }
@@ -471,6 +490,7 @@ class MainActivity : Activity() {
             setText(entry.transcript)
         }
         add(requireNotNull(transcriptInput), 10)
+        addTranscriptionAvailability(entry)
         statusText = text("", 14, mutedColor)
         add(requireNotNull(statusText), 8)
         add(button("Сохранить запись", true) {
@@ -504,6 +524,7 @@ class MainActivity : Activity() {
             vault.clearDraft()
         }) {
             draft = null
+            editorOriginal = null
             if (returnToFeed) showFeed() else showEntry(updated)
         }
     }
@@ -518,20 +539,32 @@ class MainActivity : Activity() {
 
     private fun confirmDiscard() {
         if (busy || importing) return
+        val current = captureDraft() ?: return
+        val changed = if (returnToFeed) {
+            current.text.isNotEmpty() || current.transcript.isNotEmpty() || current.attachments.isNotEmpty()
+        } else current != editorOriginal
+        if (!changed && !audio.isRecording && !transcribing) {
+            closeEditor()
+            return
+        }
         preview = AlertDialog.Builder(this).setTitle("Закрыть редактор?")
             .setMessage("Несохранённые изменения будут потеряны.")
             .setNegativeButton("Продолжить", null)
-            .setPositiveButton("Закрыть") { _, _ ->
-                draftCompletion = work({ vault.clearDraft() }) {
-                    audio.close()
-                    audio = JournalAudio(applicationContext)
-                    transcribing = false
-                    lastRecording?.delete()
-                    lastRecording = null
-                    draft = null
-                    showFeed()
-                }
-            }.show()
+            .setPositiveButton("Закрыть") { _, _ -> closeEditor() }.show()
+    }
+
+    private fun closeEditor() {
+        val original = editorOriginal
+        draftCompletion = work({ vault.clearDraft() }) {
+            audio.close()
+            audio = JournalAudio(applicationContext)
+            transcribing = false
+            lastRecording?.delete()
+            lastRecording = null
+            draft = null
+            editorOriginal = null
+            if (returnToFeed || original == null) showFeed() else showEntry(original)
+        }
     }
 
     private fun toggleRecording() {
@@ -604,13 +637,20 @@ class MainActivity : Activity() {
                 recognize(file, attachment, current.id, retry = false)
             } else {
                 file?.delete()
-                if (file != null) statusText?.text = "Локальное распознавание недоступно. Можно ввести текст вручную."
             }
         }
     }
 
+    private fun addTranscriptionAvailability(entry: JournalEntry) {
+        if (entry.attachments.none { it.mimeType.startsWith("audio/") } || polza.connected || audio.supportsTranscription) return
+        add(text(
+            "Локальное распознавание недоступно. Расшифровку можно ввести вручную или подключить Polza.ai в настройках.",
+            14, mutedColor
+        ), 12)
+    }
+
     private fun addRetryButton(attachment: Attachment, entry: JournalEntry) {
-        if (!attachment.mimeType.startsWith("audio/")) return
+        if (!attachment.mimeType.startsWith("audio/") || (!polza.connected && !audio.supportsTranscription)) return
         val label = if (polza.connected) "Распознать повторно · Polza.ai" else "Распознать повторно"
         add(button(label) {
             if (busy || importing || transcribing || audio.isRecording) {
@@ -815,22 +855,7 @@ class MainActivity : Activity() {
         }
         val uri = data?.data ?: return
         when (code) {
-            EXPORT -> if (screen == Screen.SETTINGS) askForMaster("Экспорт дневника") { password ->
-                work({
-                    try {
-                        requireNotNull(contentResolver.openOutputStream(uri, "wt")) {
-                            "Не удалось открыть файл копии."
-                        }.use { vault.exportBackup(it, password) }
-                    } catch (error: Exception) {
-                        runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
-                        throw error
-                    } finally { wipe(password) }
-                }) {
-                    preferences.edit().putLong("export_time", System.currentTimeMillis()).apply()
-                    showSettings()
-                    message("Копия сохранена.")
-                }
-            }
+            EXPORT -> if (screen == Screen.FEED || screen == Screen.SETTINGS) exportBackup(uri)
             RESTORE -> if (screen == Screen.LOCK && !vault.isInitialized) {
                 askForMaster("Восстановление дневника") { password ->
                     authenticateDevice(binding = true, secret = password, successMessage = "Дневник восстановлен.") { cipher ->
@@ -851,20 +876,53 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun exportBackup(uri: Uri) {
+        val origin = screen
+        askForMaster("Экспорт дневника", onAbandoned = { worker.execute { deleteBackupDocument(uri) } }) { password ->
+            work({
+                try {
+                    requireNotNull(contentResolver.openOutputStream(uri, "wt")) {
+                        "Не удалось открыть файл копии."
+                    }.use { vault.exportBackup(it, password) }
+                    preferences.edit().putLong("export_time", System.currentTimeMillis()).apply()
+                } catch (error: Exception) {
+                    deleteBackupDocument(uri)
+                    throw error
+                } finally { wipe(password) }
+            }) {
+                if (origin == Screen.FEED) showFeed() else showSettings()
+                message("Копия сохранена.")
+            }
+        }
+    }
+
+    private fun deleteBackupDocument(uri: Uri) {
+        runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+    }
+
     private fun input(uri: Uri) = requireNotNull(contentResolver.openInputStream(uri)) {
         "Не удалось открыть файл."
     }
 
-    private fun askForMaster(title: String, action: (CharArray) -> Unit) {
+    private fun askForMaster(title: String, onAbandoned: () -> Unit = {}, action: (CharArray) -> Unit) {
         val fields = column().apply { setPadding(dp(20), 0, dp(20), 0) }
         val password = field("Мастер-пароль", secret = true)
+        var submitted = false
         fields.addView(password)
         secretDialog = AlertDialog.Builder(this).setTitle(title).setView(fields)
             .setNegativeButton("Отмена", null)
-            .setPositiveButton("Продолжить") { _, _ -> action(takeSecret(password)) }
+            .setPositiveButton("Продолжить") { _, _ ->
+                submitted = true
+                action(takeSecret(password))
+            }
             .show().also {
                 it.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                it.setOnDismissListener { password.text.clear(); secretDialog = null }
+                it.setOnDismissListener {
+                    password.text.clear()
+                    secretDialog = null
+                    if (!submitted) onAbandoned()
+                    drainWatchInbox()
+                }
             }
     }
 
@@ -895,6 +953,7 @@ class MainActivity : Activity() {
         lastRecording?.delete()
         lastRecording = null
         draft = null
+        editorOriginal = null
         draftImport = null
         draftCompletion = null
         locking = true
@@ -970,9 +1029,9 @@ class MainActivity : Activity() {
     private fun dayName(day: LocalDate): String {
         val today = LocalDate.now()
         return when (day) {
-            today -> "Сегодня"
-            today.minusDays(1) -> "Вчера"
-            else -> day.format(dayFormat)
+            today -> "Сегодня, ${day.format(dayFormat)}"
+            today.minusDays(1) -> "Вчера, ${day.format(dayFormat)}"
+            else -> day.format(fullDateFormat)
         }
     }
 
