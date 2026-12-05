@@ -81,6 +81,7 @@ class MainActivity : Activity() {
     private var promptSecret: CharArray? = null
     private var resumeDeviceAuth: (() -> Unit)? = null
     private var lastRecording: File? = null
+    private var pendingRetry: Attachment? = null
     private var transcribing = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -366,6 +367,7 @@ class MainActivity : Activity() {
         }
         entry.attachments.forEach { attachment ->
             add(button(attachment.name) { showAttachment(attachment) }, 8)
+            addRetryButton(attachment, entry)
         }
         add(button("Редактировать", true) { openEditor(entry, fromFeed = false) }, 8)
         add(button("Удалить запись") {
@@ -407,12 +409,13 @@ class MainActivity : Activity() {
             val item = row()
             item.addView(text(attachment.name, 15, INK), LinearLayout.LayoutParams(0, -2, 1f))
             item.addView(button("Убрать") {
-                if (audio.isRecording || importing) return@button
+                if (audio.isRecording || importing || busy || transcribing) return@button
                 val current = captureDraft() ?: return@button
                 draft = current.copy(attachments = current.attachments.filterNot { it.id == attachment.id })
                 renderEditor()
             })
             add(item, 6)
+            addRetryButton(attachment, entry)
         }
         transcriptInput = field("Расшифровка аудио", multiline = true).apply {
             minLines = 2
@@ -522,6 +525,16 @@ class MainActivity : Activity() {
     @Deprecated("Platform permission callback")
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
+        if (code == RETRY_PERMISSION) {
+            val attachment = pendingRetry ?: return
+            pendingRetry = null
+            val entry = draft ?: return
+            if (screen == Screen.EDITOR && entry.attachments.contains(attachment)) {
+                if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) retryAttachment(attachment, entry.id)
+                else message("Для локального распознавания нужен доступ к микрофону.")
+            }
+            return
+        }
         if (code == MICROPHONE && screen == Screen.EDITOR && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             startRecording()
         }
@@ -540,29 +553,82 @@ class MainActivity : Activity() {
             val current = captureDraft() ?: run { file?.delete(); return@work }
             draft = current.copy(attachments = current.attachments + attachment)
             renderEditor()
+            importing = false
             if (transcribe && file != null && (polza.connected || audio.supportsTranscription)) {
-                importing = false
-                transcribing = true
-                val online = polza.connected
-                statusText?.text = if (online) "Распознаём речь через Polza.ai…" else "Распознаём речь на устройстве…"
-                val expected = generation
-                val completed: (Result<String>) -> Unit = { result ->
-                    file.delete()
-                    if (generation == expected && screen == Screen.EDITOR && draft?.id == current.id) {
-                        transcribing = false
-                        result.onSuccess { recognized ->
-                            val field = transcriptInput ?: return@onSuccess
-                            field.append(if (field.text.isEmpty()) recognized else "\n\n$recognized")
-                            statusText?.text = "Расшифровка готова"
-                        }.onFailure { statusText?.text = it.message ?: "Можно ввести расшифровку вручную." }
-                    }
-                }
-                if (online) audio.transcribeOnline(file, polza, completed) else audio.transcribe(file, completed)
+                recognize(file, attachment, current.id, retry = false)
             } else {
                 file?.delete()
-                importing = false
                 if (transcribe) statusText?.text = "Локальное распознавание недоступно. Можно ввести текст вручную."
             }
+        }
+    }
+
+    private fun addRetryButton(attachment: Attachment, entry: JournalEntry) {
+        if (!attachment.mimeType.startsWith("audio/")) return
+        val label = if (polza.connected) "Распознать повторно · Polza.ai" else "Распознать повторно"
+        add(button(label) {
+            if (busy || importing || transcribing || audio.isRecording) {
+                message("Дождитесь окончания текущей операции.")
+                return@button
+            }
+            if (!polza.connected && !audio.supportsTranscription) {
+                message("Локальное распознавание недоступно. Можно подключить Polza.ai в настройках.")
+                return@button
+            }
+            if (screen == Screen.ENTRY) openEditor(entry, fromFeed = false)
+            if (!polza.connected && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                pendingRetry = attachment
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RETRY_PERMISSION)
+            } else {
+                retryAttachment(attachment, entry.id)
+            }
+        }, 8)
+    }
+
+    private fun retryAttachment(attachment: Attachment, entryId: String) {
+        importing = true
+        statusText?.text = "Открываем аудио…"
+        work({ vault.attachmentToCache(attachment) }, onFailure = {
+            importing = false
+            statusText?.text = "Не удалось открыть аудио."
+        }, onStale = { it.delete() }) { file ->
+            importing = false
+            lastRecording = file
+            recognize(file, attachment, entryId, retry = true)
+        }
+    }
+
+    private fun recognize(file: File, attachment: Attachment, entryId: String, retry: Boolean) {
+        val online = polza.connected
+        val expected = generation
+        transcribing = true
+        statusText?.text = if (online) "Распознаём речь через Polza.ai…" else "Распознаём речь на устройстве…"
+        val completed: (Result<String>) -> Unit = { result ->
+            file.delete()
+            if (generation == expected && screen == Screen.EDITOR && draft?.id == entryId) {
+                transcribing = false
+                result.onSuccess { recognized ->
+                    val field = transcriptInput ?: return@onSuccess
+                    statusText?.text = "Расшифровка готова"
+                    if (retry && field.text.isNotBlank()) {
+                        preview = AlertDialog.Builder(this).setTitle("Новая расшифровка")
+                            .setMessage(recognized)
+                            .setNeutralButton("Отмена", null)
+                            .setNegativeButton("Добавить") { _, _ -> field.append("\n\n$recognized") }
+                            .setPositiveButton("Заменить весь текст") { _, _ -> field.setText(recognized) }
+                            .show()
+                        preview?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        field.append(if (field.text.isEmpty()) recognized else "\n\n$recognized")
+                    }
+                }.onFailure { statusText?.text = it.message ?: "Не удалось распознать речь." }
+            }
+        }
+        try {
+            if (online) audio.transcribeOnline(file, polza, attachment, completed)
+            else audio.transcribe(file, completed)
+        } catch (e: Exception) {
+            completed(Result.failure(e))
         }
     }
 
@@ -671,7 +737,7 @@ class MainActivity : Activity() {
     }
 
     private fun launchPicker(code: Int, mime: String) {
-        if (busy || importing || audio.isRecording) return
+        if (busy || importing || transcribing || audio.isRecording) return
         val action = if (code == EXPORT) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT
         val request = Intent(action).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -766,6 +832,7 @@ class MainActivity : Activity() {
             return
         }
         generation++
+        pendingRetry = null
         picker = null
         busy = false
         importing = false
@@ -781,14 +848,17 @@ class MainActivity : Activity() {
         showGate()
     }
 
-    private fun <T> work(block: () -> T, onFailure: () -> Unit = {}, completed: (T) -> Unit) {
+    private fun <T> work(block: () -> T, onFailure: () -> Unit = {}, onStale: (T) -> Unit = {}, completed: (T) -> Unit) {
         if (busy) return
         busy = true
         val expected = generation
         worker.execute {
             val result = runCatching(block)
             runOnUiThread {
-                if (expected != generation || isDestroyed) return@runOnUiThread
+                if (expected != generation || isDestroyed) {
+                    result.onSuccess(onStale)
+                    return@runOnUiThread
+                }
                 busy = false
                 result.fold(completed) {
                     onFailure()
@@ -904,6 +974,7 @@ class MainActivity : Activity() {
     private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS }
 
     private companion object {
+        const val RETRY_PERMISSION = 16
         const val POLZA_QR = 15
         const val EXPORT = 10
         const val RESTORE = 11

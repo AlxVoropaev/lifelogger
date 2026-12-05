@@ -57,11 +57,16 @@ internal class PolzaSettings(context: Context) {
 internal fun polzaConnection() =
     URL("https://polza.ai/api/v1/audio/transcriptions").openConnection() as HttpURLConnection
 
-internal fun transcribeWithPolza(connection: HttpURLConnection, key: String, file: File): String {
+internal fun transcribeWithPolza(connection: HttpURLConnection, key: String, file: File, attachment: Attachment): String {
     val boundary = UUID.randomUUID().toString()
+    val mime = attachment.mimeType.lowercase().takeIf { it.matches(Regex("audio/[a-z0-9.+-]+")) }
+        ?: "application/octet-stream"
+    val extension = attachment.name.substringAfterLast('.', "").lowercase()
+        .takeIf { it.matches(Regex("[a-z0-9]{1,8}")) }
+        ?: android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
     val header = ("--$boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai/gpt-4o-mini-transcribe\r\n" +
-        "--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\n" +
-        "Content-Type: audio/wav\r\n\r\n").toByteArray()
+        "--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.$extension\"\r\n" +
+        "Content-Type: $mime\r\n\r\n").toByteArray()
     val end = "\r\n--$boundary--\r\n".toByteArray()
     connection.apply {
         requestMethod = "POST"

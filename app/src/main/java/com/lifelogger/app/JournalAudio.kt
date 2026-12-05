@@ -220,13 +220,13 @@ class JournalAudio(private val context: Context) : AutoCloseable {
         }
     }
 
-    internal fun transcribeOnline(file: File, settings: PolzaSettings, onResult: (Result<String>) -> Unit) {
+    internal fun transcribeOnline(file: File, settings: PolzaSettings, attachment: Attachment, onResult: (Result<String>) -> Unit) {
         checkMainThread()
         val connection = polzaConnection()
         upload = connection
         recognitionCallback = onResult
         worker.execute {
-            val result = runCatching { transcribeWithPolza(connection, settings.key(), file) }
+            val result = runCatching { transcribeWithPolza(connection, settings.key(), file, attachment) }
             connection.disconnect()
             main.post {
                 if (upload === connection) {
