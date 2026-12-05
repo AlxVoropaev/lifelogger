@@ -216,6 +216,12 @@ class Vault(context: Context) {
         writeEntryData(entry, entryJson(entry), AtomicFile(File(folder, "${entry.id}.entry")), "entry:${entry.id}", folder)
     }
 
+    @Synchronized internal fun saveQueuedTranscript(id: String, audio: Attachment, transcript: String): JournalEntry? {
+        val entry = readEntry(id) ?: return null
+        if (entry.transcript.isNotBlank() || audio !in entry.attachments) return null
+        return entry.copy(transcript = transcript).also(::saveEntry)
+    }
+
     @Synchronized internal fun saveDraft(draft: JournalDraft) {
         val folder = dataDirectory()
         val json = entryJson(draft.entry).put("fromFeed", draft.fromFeed)

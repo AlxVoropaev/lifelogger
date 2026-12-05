@@ -27,7 +27,7 @@ class VaultSmokeTest : Instrumentation() {
         val result = runCatching { checkRecovery() }
         val report = Bundle().apply {
             putString("stream", result.exceptionOrNull()?.stackTraceToString()
-                ?: "Vault smoke passed: master recovery, attachment recovery, encrypted drafts, tampering, truncation, record isolation and encrypted watch inbox.\n")
+                ?: "Vault smoke passed: recovery, damaged-record isolation, encrypted drafts, watch and widget inboxes, and queued transcripts.\n")
         }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, report)
     }
@@ -141,6 +141,7 @@ class VaultSmokeTest : Instrumentation() {
             check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(1, 0))
             val received = watchVault.entries().single()
             check(received.id == recordingId.toString() && received.timestamp == recordingTime)
+            check(AudioInbox.nextTranscription(watchContext, null) == null)
             check(watchVault.attachmentToCache(received.attachments.single()).readBytes().contentEquals(audio))
             watchVault.deleteEntry(received.id)
             val duplicate = payload.inputStream()
@@ -153,21 +154,42 @@ class VaultSmokeTest : Instrumentation() {
             AudioInbox.stage(watchContext, damagedId, recordingTime, audio.size.toLong(), audio.inputStream())
             AudioInbox.stage(watchContext, intactId, recordingTime, audio.size.toLong(), audio.inputStream())
             File(pending.parentFile, "$damagedId.pending").writeBytes(byteArrayOf(0))
-            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(1, 1))
+            check(AudioInbox.drain(watchContext, watchVault, autoTranscribe = true) == AudioInbox.DrainResult(1, 1))
             check(watchVault.entries().single().id == intactId.toString())
+            val watchJob = checkNotNull(AudioInbox.nextTranscription(watchContext, null))
+            check(watchJob == AudioInbox.Transcription(AudioInbox.Source.WATCH, intactId.toString()))
             watchVault.lock()
             val widgetId = UUID.randomUUID()
             AudioInbox.stage(
                 watchContext, widgetId, recordingTime, audio.size.toLong(), audio.inputStream(), AudioInbox.Source.WIDGET
             )
             watchVault.unlockWithMaster(master)
-            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(1, 1))
+            check(AudioInbox.drain(watchContext, watchVault, autoTranscribe = true) == AudioInbox.DrainResult(1, 1))
             val widgetEntry = checkNotNull(watchVault.readEntry(widgetId.toString()))
             check(widgetEntry.timestamp == recordingTime)
             val widgetAudio = widgetEntry.attachments.single()
             check(widgetAudio.mimeType == "audio/wav" && widgetAudio.name == "Быстрая запись.wav")
             check(watchVault.attachmentToCache(widgetAudio).readBytes().contentEquals(audio))
-            check(AudioInbox.drain(watchContext, watchVault) == AudioInbox.DrainResult(0, 1))
+            check(AudioInbox.nextTranscription(watchContext, watchJob.entryId) ==
+                AudioInbox.Transcription(AudioInbox.Source.WIDGET, widgetId.toString()))
+            val watchEntry = checkNotNull(watchVault.readEntry(watchJob.entryId))
+            check(watchVault.saveQueuedTranscript(watchEntry.id, watchEntry.attachments.single(), "Запись с часов")
+                ?.transcript == "Запись с часов")
+            AudioInbox.finishTranscription(watchContext, watchJob)
+            val widgetJob = checkNotNull(AudioInbox.nextTranscription(watchContext, null))
+            check(widgetJob.entryId == widgetEntry.id)
+            check(watchVault.saveQueuedTranscript(widgetEntry.id, widgetAudio, "Запись из виджета")
+                ?.transcript == "Запись из виджета")
+            watchVault.saveEntry(widgetEntry.copy(transcript = "Введено вручную"))
+            check(watchVault.saveQueuedTranscript(widgetEntry.id, widgetAudio, "Облачный текст") == null)
+            check(watchVault.readEntry(widgetEntry.id)?.transcript == "Введено вручную")
+            AudioInbox.finishTranscription(watchContext, widgetJob)
+            check(AudioInbox.nextTranscription(watchContext, null) == null)
+            AudioInbox.stage(
+                watchContext, widgetId, recordingTime, audio.size.toLong(), audio.inputStream(), AudioInbox.Source.WIDGET
+            )
+            check(AudioInbox.drain(watchContext, watchVault, autoTranscribe = true) == AudioInbox.DrainResult(0, 1))
+            check(AudioInbox.nextTranscription(watchContext, null) == null)
             watchVault.lock()
             restored.lock()
             original.lock()

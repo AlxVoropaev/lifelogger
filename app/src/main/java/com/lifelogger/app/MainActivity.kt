@@ -116,9 +116,13 @@ class MainActivity : Activity() {
     private var promptSecret: CharArray? = null
     private var resumeDeviceAuth: (() -> Unit)? = null
     private var lastRecording: File? = null
-    private var pendingRetry: Attachment? = null
     private var transcribing = false
     private var audioInboxPending = false
+    private var inboxTranscriptionPending = false
+    private var inboxUpload: AudioInbox.Transcription? = null
+    private var inboxTranscript: InboxTranscript? = null
+    private var viewedEntryId: String? = null
+    private val inboxAudio by lazy { JournalAudio(applicationContext) }
     private val audioInboxListener: () -> Unit = {
         audioInboxPending = true
         drainAudioInbox()
@@ -190,6 +194,8 @@ class MainActivity : Activity() {
         handler.removeCallbacks(recordingTick)
         stopPlayback()
         audio.close()
+        cancelInboxTranscription()
+        inboxAudio.close()
         lastRecording?.delete()
         worker.execute { vault.lock() }
     }
@@ -210,6 +216,7 @@ class MainActivity : Activity() {
 
     private fun layout(newScreen: Screen) {
         if (::scroll.isInitialized && screen == Screen.FEED && newScreen != Screen.LOCK) feedScroll = scroll.scrollY
+        if (screen == Screen.EDITOR && newScreen != Screen.EDITOR) inboxTranscriptionPending = true
         screen = newScreen
         bodyInput = null
         transcriptInput = null
@@ -422,14 +429,86 @@ class MainActivity : Activity() {
     }
 
     private fun drainAudioInbox() {
-        if (!audioInboxPending || busy || !foreground || screen == Screen.LOCK || isDestroyed ||
+        if (busy || !foreground || screen == Screen.LOCK || isDestroyed ||
             picker != null || secretDialog != null
         ) return
-        audioInboxPending = false
-        work({ AudioInbox.drain(applicationContext, vault) }) { result ->
-            if (result.failed > 0) message("Не удалось прочитать некоторые входящие аудиозаписи. Они сохранены для повторной попытки.")
-            if (result.imported > 0 && screen == Screen.FEED) showFeed()
+        if (audioInboxPending) {
+            audioInboxPending = false
+            work({ AudioInbox.drain(applicationContext, vault, autoTranscribe = polza.connected) }) { result ->
+                inboxTranscriptionPending = true
+                if (result.failed > 0) message("Не удалось прочитать некоторые входящие аудиозаписи. Они сохранены для повторной попытки.")
+                if (result.imported > 0 && screen == Screen.FEED) showFeed()
+            }
+        } else if (polza.connected) {
+            processInboxTranscription()
         }
+    }
+
+    private fun processInboxTranscription() {
+        val editingId = draft?.id.takeIf { screen == Screen.EDITOR }
+        val completed = inboxTranscript
+        if (completed != null) {
+            if (completed.job.entryId != editingId) saveInboxTranscript(completed)
+            return
+        }
+        if (inboxUpload != null || !inboxTranscriptionPending) return
+        inboxTranscriptionPending = false
+        work({
+            val job = AudioInbox.nextTranscription(applicationContext, editingId) ?: return@work null
+            val prepared = runCatching {
+                val entry = vault.readEntry(job.entryId)?.takeIf { it.transcript.isBlank() }
+                entry?.attachments?.firstOrNull {
+                    it.name == job.source.filename && it.mimeType == job.source.mimeType
+                }?.let { it to vault.attachmentToCache(it) }
+            }
+            job to prepared
+        }, onStale = { it?.second?.getOrNull()?.second?.delete() }) { next ->
+            if (next != null) {
+                val (job, prepared) = next
+                prepared.fold({ media ->
+                    if (media == null) inboxTranscript = InboxTranscript(job, null, Result.success(null))
+                    else uploadInboxAudio(job, media.first, media.second)
+                }, { inboxTranscript = InboxTranscript(job, null, Result.failure(it)) })
+            }
+        }
+    }
+
+    private fun uploadInboxAudio(job: AudioInbox.Transcription, attachment: Attachment, file: File) {
+        inboxUpload = job
+        val complete: (Result<String>) -> Unit = { result ->
+            file.delete()
+            if (inboxUpload == job) {
+                inboxUpload = null
+                inboxTranscript = InboxTranscript(job, attachment, result)
+                drainAudioInbox()
+            }
+        }
+        runCatching { inboxAudio.transcribeOnline(file, polza, attachment, complete) }
+            .onFailure { complete(Result.failure(it)) }
+    }
+
+    private fun saveInboxTranscript(completed: InboxTranscript) {
+        inboxTranscript = null
+        work({
+            val updated = completed.result.getOrNull()?.let { transcript ->
+                vault.saveQueuedTranscript(completed.job.entryId, requireNotNull(completed.attachment), transcript)
+            }
+            AudioInbox.finishTranscription(applicationContext, completed.job)
+            updated
+        }) { entry ->
+            inboxTranscriptionPending = true
+            if (completed.result.isFailure) message("Не удалось распознать входящую запись. Аудио сохранено, распознавание можно повторить вручную.")
+            if (entry != null) {
+                if (screen == Screen.FEED) showFeed()
+                if (screen == Screen.ENTRY && viewedEntryId == entry.id) showEntry(entry)
+            }
+        }
+    }
+
+    private fun cancelInboxTranscription() {
+        inboxUpload = null
+        inboxTranscript = null
+        inboxAudio.cancelTranscription()
     }
 
     private fun showFeed() {
@@ -489,6 +568,7 @@ class MainActivity : Activity() {
     private fun showEntry(entry: JournalEntry) {
         stopPlayback()
         layout(Screen.ENTRY)
+        viewedEntryId = entry.id
         val more = iconButton(R.drawable.ic_journal_more, "Действия с записью") { }
         more.setOnClickListener {
             if (busy) return@setOnClickListener
@@ -721,16 +801,6 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         RecordingWidget.refresh(this)
-        if (code == RETRY_PERMISSION) {
-            val attachment = pendingRetry ?: return
-            pendingRetry = null
-            val entry = draft ?: return
-            if (screen == Screen.EDITOR && entry.attachments.contains(attachment)) {
-                if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) retryAttachment(attachment, entry.id)
-                else message("Для локального распознавания нужен доступ к микрофону.")
-            }
-            return
-        }
         if (code == MICROPHONE && screen == Screen.EDITOR) {
             if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startRecording()
             else updateEditorStatus("Разрешите доступ к микрофону в настройках Android или добавьте аудиофайл.")
@@ -765,7 +835,7 @@ class MainActivity : Activity() {
             draft = current.copy(attachments = current.attachments + attachment)
             renderEditor()
             importing = false
-            if (file != null && (polza.connected || audio.supportsTranscription)) {
+            if (file != null && polza.connected) {
                 recognize(file, attachment, current.id, retry = false)
             } else {
                 file?.delete()
@@ -775,32 +845,22 @@ class MainActivity : Activity() {
     }
 
     private fun addTranscriptionAvailability(entry: JournalEntry) {
-        if (entry.attachments.none { it.mimeType.startsWith("audio/") } || polza.connected || audio.supportsTranscription) return
+        if (entry.attachments.none { it.mimeType.startsWith("audio/") } || polza.connected) return
         add(text(
-            "Локальное распознавание недоступно. Расшифровку можно ввести вручную или подключить Polza.ai в настройках.",
+            "Введите расшифровку вручную или подключите Polza.ai в настройках.",
             14, mutedColor
         ), 12)
     }
 
     private fun addRetryButton(attachment: Attachment, entry: JournalEntry) {
-        if (!attachment.mimeType.startsWith("audio/") || (!polza.connected && !audio.supportsTranscription)) return
-        val label = if (polza.connected) "Распознать повторно · Polza.ai" else "Распознать повторно"
-        add(button(label) {
+        if (!attachment.mimeType.startsWith("audio/") || !polza.connected) return
+        add(button("Распознать повторно · Polza.ai") {
             if (busy || importing || transcribing || audio.isRecording) {
                 message("Дождитесь окончания текущей операции.")
                 return@button
             }
-            if (!polza.connected && !audio.supportsTranscription) {
-                message("Локальное распознавание недоступно. Можно подключить Polza.ai в настройках.")
-                return@button
-            }
             if (screen == Screen.ENTRY) openEditor(entry, fromFeed = false)
-            if (!polza.connected && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                pendingRetry = attachment
-                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), RETRY_PERMISSION)
-            } else {
-                retryAttachment(attachment, entry.id)
-            }
+            retryAttachment(attachment, entry.id)
         }, 8)
     }
 
@@ -818,11 +878,9 @@ class MainActivity : Activity() {
 
     private fun recognize(file: File, attachment: Attachment, entryId: String, retry: Boolean) {
         lastRecording = file
-        val online = polza.connected
         val expected = generation
         transcribing = true
-        val mode = if (online) "через Polza.ai" else "на устройстве"
-        updateEditorStatus("Аудио в черновике · распознаём речь $mode…")
+        updateEditorStatus("Аудио в черновике · распознаём речь через Polza.ai…")
         val completed: (Result<String>) -> Unit = { result ->
             file.delete()
             if (generation == expected && screen == Screen.EDITOR && draft?.id == entryId) {
@@ -848,8 +906,7 @@ class MainActivity : Activity() {
             }
         }
         try {
-            if (online) audio.transcribeOnline(file, polza, attachment, completed)
-            else audio.transcribe(file, completed)
+            audio.transcribeOnline(file, polza, attachment, completed)
         } catch (e: Exception) {
             completed(Result.failure(e))
         }
@@ -1019,7 +1076,7 @@ class MainActivity : Activity() {
         }, 8)
         add(settingsRow("Заблокировать дневник", action = ::lock), 16)
         add(heading("Голосовые заметки", 19), 8)
-        add(settingsRow("Распознавание речи", if (polza.connected) "Polza.ai · облако" else "На устройстве", ::showSpeech), 16)
+        add(settingsRow("Распознавание речи", if (polza.connected) "Polza.ai · облако" else "Polza.ai не подключён", ::showSpeech), 16)
         add(heading("Приложение", 19), 8)
         add(settingsRow("Проверить обновления", "Версия ${BuildConfig.VERSION_NAME}") {
             updater.checkForUpdates(manual = true)
@@ -1060,24 +1117,21 @@ class MainActivity : Activity() {
         addBar("Настройки", ::showSettings)
         add(display("Распознавание речи", 32), 16)
         if (polza.connected) {
-            add(info("Polza.ai подключён", "Новые записи с микрофона отправляются в Polza.ai для расшифровки."), 16)
+            add(info("Polza.ai подключён", "Новые записи с микрофона, часов и виджета автоматически отправляются в Polza.ai для расшифровки."), 16)
             add(settingsRow("Заменить ключ по QR") { askPolzaConsent() }, 8)
-            add(settingsRow("Отключить и удалить ключ", "Вернуться к локальному режиму") {
+            add(settingsRow("Отключить и удалить ключ") {
+                cancelInboxTranscription()
                 work({ polza.disconnect() }) { showSpeech() }
             })
         } else {
-            add(info("На устройстве", "Аудио не отправляется в Polza.ai."), 16)
-            add(heading("Если распознавание недоступно", 19), 6)
-            add(text("Аудио можно сохранить, а расшифровку ввести вручную.", 16, mutedColor), 16)
-            add(heading("Облачный вариант", 19), 6)
-            add(text("Polza.ai можно подключить отдельно по QR-коду.", 16, mutedColor))
+            add(info("Polza.ai не подключён", "Аудио сохраняется в дневнике. Расшифровку можно ввести вручную."), 16)
             addFooter(button("Настроить Polza.ai", true) { askPolzaConsent() })
         }
     }
 
     private fun askPolzaConsent() {
         preview = AlertDialog.Builder(this).setTitle("Подключить Polza.ai?")
-            .setMessage("Новые записи с микрофона будут автоматически отправляться в Polza.ai для расшифровки. Оплата — с вашего аккаунта.")
+            .setMessage("Новые записи с микрофона, часов и виджета будут автоматически отправляться в Polza.ai для расшифровки. Оплата — с вашего аккаунта.")
             .setNegativeButton("Не подключать", null)
             .setPositiveButton("Согласен, открыть сканер") { _, _ ->
                 picker = POLZA_QR
@@ -1157,7 +1211,10 @@ class MainActivity : Activity() {
         if (result != RESULT_OK) return
         if (code == POLZA_QR && screen == Screen.SPEECH) {
             val payload = data?.getStringExtra("SCAN_RESULT") ?: return
-            work({ polza.connect(payload) }) { showSpeech() }
+            work({ polza.connect(payload) }) {
+                inboxTranscriptionPending = true
+                showSpeech()
+            }
             return
         }
         val uri = data?.data ?: return
@@ -1247,7 +1304,7 @@ class MainActivity : Activity() {
         val pendingCompletion = draftCompletion
         val recording = if (checkpoint != null && audio.isRecording) audio.finishRecording() else null
         generation++
-        pendingRetry = null
+        cancelInboxTranscription()
         picker = null
         busy = false
         importing = false
@@ -1530,13 +1587,17 @@ class MainActivity : Activity() {
     private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS, BACKUP, SPEECH, RESTORE }
 
     private data class ImportedMedia(val attachment: Attachment, val recording: File?)
+    private data class InboxTranscript(
+        val job: AudioInbox.Transcription,
+        val attachment: Attachment?,
+        val result: Result<String?>
+    )
 
     private companion object {
         // A recreated activity must wait for the previous one to checkpoint and lock.
         val worker = Executors.newSingleThreadExecutor()
         const val RECORDING_NAME = "Голосовая запись.wav"
         const val RECORDING_MIME = "audio/wav"
-        const val RETRY_PERMISSION = 16
         const val POLZA_QR = 15
         const val EXPORT = 10
         const val RESTORE = 11

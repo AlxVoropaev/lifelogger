@@ -38,6 +38,8 @@ object AudioInbox {
 
     data class DrainResult(val imported: Int, val failed: Int)
 
+    internal data class Transcription(val source: Source, val entryId: String)
+
     fun addListener(listener: () -> Unit) { listeners.add(listener) }
     fun removeListener(listener: () -> Unit) { listeners.remove(listener) }
 
@@ -90,13 +92,13 @@ object AudioInbox {
 
     /** Run on the diary's worker while unlocked. A broken recording does not hide other ones. */
     @Synchronized
-    fun drain(context: Context, vault: Vault): DrainResult {
-        val watch = drain(context, vault, Source.WATCH)
-        val widget = drain(context, vault, Source.WIDGET)
+    fun drain(context: Context, vault: Vault, autoTranscribe: Boolean = false): DrainResult {
+        val watch = drain(context, vault, Source.WATCH, autoTranscribe)
+        val widget = drain(context, vault, Source.WIDGET, autoTranscribe)
         return DrainResult(watch.imported + widget.imported, watch.failed + widget.failed)
     }
 
-    private fun drain(context: Context, vault: Vault, source: Source): DrainResult {
+    private fun drain(context: Context, vault: Vault, source: Source, autoTranscribe: Boolean): DrainResult {
         val root = root(context, source)
         var imported = 0
         var failed = 0
@@ -123,6 +125,7 @@ object AudioInbox {
                         copyExactly(input, null, size - input.bytesRead)
                         require(input.read() == -1) { "Лишние данные в аудиозаписи" }
                     }
+                    if (autoTranscribe) transcriptionMarker(root, id.toString()).createNewFile()
                     val marker = receipt.startWrite()
                     try {
                         marker.write(1)
@@ -142,6 +145,25 @@ object AudioInbox {
         }
         return DrainResult(imported, failed)
     }
+
+    internal fun nextTranscription(context: Context, exceptEntryId: String?): Transcription? {
+        for (source in Source.entries) {
+            val root = root(context, source)
+            for (file in root.listFiles().orEmpty()) {
+                if (!file.name.endsWith(".transcribe")) continue
+                val entryId = file.name.removeSuffix(".transcribe")
+                if (entryId != exceptEntryId) return Transcription(source, entryId)
+            }
+        }
+        return null
+    }
+
+    internal fun finishTranscription(context: Context, job: Transcription) {
+        val marker = transcriptionMarker(root(context, job.source), job.entryId)
+        check(marker.delete() || !marker.exists()) { "Не удалось очистить очередь распознавания." }
+    }
+
+    private fun transcriptionMarker(root: File, entryId: String) = File(root, "$entryId.transcribe")
 
     private fun root(context: Context, source: Source) = File(context.noBackupFilesDir, source.directory).apply {
         check(mkdirs() || isDirectory) { "Не удалось создать папку для аудиозаписей" }
