@@ -19,7 +19,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <provider android:name=".UpdaterApkProvider" android:authorities="${applicationId}.updates"
+        <provider android:name="com.lifelogger.update.UpdaterApkProvider" android:authorities="${applicationId}.updates"
             android:exported="false" android:grantUriPermissions="true" />
         <service android:name=".WatchAudioListener" android:exported="true">
             <intent-filter>

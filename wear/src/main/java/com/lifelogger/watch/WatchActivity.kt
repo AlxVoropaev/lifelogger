@@ -17,6 +17,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.lifelogger.update.ReleaseUpdater
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -25,6 +26,10 @@ class WatchActivity : Activity() {
     private lateinit var timer: TextView
     private lateinit var status: TextView
     private lateinit var button: Button
+    private var resumed = false
+    private val updater by lazy {
+        ReleaseUpdater(this, watch = true) { resumed && RecordingService.state.phase == RecordingService.Phase.IDLE }
+    }
     private val refresh = object : Runnable {
         override fun run() {
             render()
@@ -128,10 +133,13 @@ class WatchActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         main.post(refresh)
+        if (!BuildConfig.DEBUG && !updater.resumePendingInstall()) updater.checkForUpdates()
     }
 
     override fun onPause() {
+        resumed = false
         main.removeCallbacks(refresh)
         super.onPause()
     }

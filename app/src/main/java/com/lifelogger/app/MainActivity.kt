@@ -37,6 +37,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import com.lifelogger.update.ReleaseUpdater
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate

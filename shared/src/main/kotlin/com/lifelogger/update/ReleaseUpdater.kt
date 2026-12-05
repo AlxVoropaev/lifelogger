@@ -1,4 +1,4 @@
-package com.lifelogger.app
+package com.lifelogger.update
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.FeatureInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.database.Cursor
@@ -29,9 +30,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ReleaseUpdater(
     private val activity: Activity,
     private val repository: String = "AlxVoropaev/lifelogger",
+    private val watch: Boolean = false,
+    private val canPresent: () -> Boolean = { true },
 ) {
     private val preferences = activity.getSharedPreferences("release-updater", 0)
     private val busy = AtomicBoolean(false)
+    private val assetName = if (watch) "lifelogger-watch.apk" else "lifelogger.apk"
 
     init {
         require(repository.matches(Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")))
@@ -39,6 +43,7 @@ class ReleaseUpdater(
 
     /** Call on app launch; automatic checks are limited to once every six hours. */
     fun checkForUpdates(manual: Boolean = false) {
+        if (!canPresent()) return
         val now = System.currentTimeMillis()
         val elapsed = now - preferences.getLong("last-check", 0)
         if (!manual && elapsed in 0 until CHECK_INTERVAL_MS) return
@@ -51,13 +56,16 @@ class ReleaseUpdater(
                     busy.set(false)
                     if (release == null) {
                         if (manual) message("У вас последняя версия")
-                    } else {
+                    } else if (canPresent()) {
                         AlertDialog.Builder(activity)
                             .setTitle("Обновление ${release.tag}")
-                            .setMessage("Скачать новую версию с GitHub? После проверки APK Android предложит подтвердить установку. Записи и настройки сохранятся.")
+                            .setMessage(if (watch) "Скачать с GitHub?" else
+                                "Скачать новую версию с GitHub? После проверки APK Android предложит подтвердить установку. Записи и настройки сохранятся.")
                             .setNegativeButton("Позже", null)
                             .setPositiveButton("Скачать") { _, _ -> download(release) }
                             .show()
+                    } else {
+                        preferences.edit().remove("last-check").apply()
                     }
                 }
             } catch (error: Exception) {
@@ -68,19 +76,33 @@ class ReleaseUpdater(
     }
 
     /** Call from Activity.onResume() to finish a user-approved unknown-source settings flow. */
-    fun resumePendingInstall() {
-        val name = preferences.getString("pending-apk", null) ?: return
-        preferences.edit().remove("pending-apk").apply()
-        if (!activity.packageManager.canRequestPackageInstalls()) return
+    fun resumePendingInstall(): Boolean {
+        if (!canPresent()) return false
+        val pending = preferences.getString("pending-apk", null)
+        val name = pending ?: preferences.getString("ready-apk", null) ?: return false
+        if (pending != null && !activity.packageManager.canRequestPackageInstalls()) {
+            preferences.edit().remove("pending-apk").apply()
+            return false
+        }
+        if (!busy.compareAndSet(false, true)) return true
         worker.execute {
             try {
                 val apk = UpdaterApkProvider.apkFile(activity.cacheDir, name)
                 verifyPackage(apk)
-                ui { launchInstaller(apk) }
+                ui {
+                    if (canPresent()) {
+                        preferences.edit().remove("ready-apk").remove("pending-apk").apply()
+                        if (pending == null) requestInstall(apk) else launchInstaller(apk)
+                    }
+                }
             } catch (error: Exception) {
+                preferences.edit().remove("ready-apk").remove("pending-apk").remove("last-check").apply()
                 ui { message(error.message ?: "Не удалось открыть обновление") }
+            } finally {
+                busy.set(false)
             }
         }
+        return true
     }
 
     private data class Release(val tag: String, val code: Long, val url: URL, val size: Long, val digest: String?)
@@ -108,10 +130,10 @@ class ReleaseUpdater(
             val assets = json.getJSONArray("assets")
             for (index in 0 until assets.length()) {
                 val asset = assets.getJSONObject(index)
-                if (asset.optString("name") != "lifelogger.apk" || asset.optString("state") != "uploaded") continue
+                if (asset.optString("name") != assetName || asset.optString("state") != "uploaded") continue
                 val url = URL(asset.getString("browser_download_url"))
                 check(url.protocol == "https" && url.host == "github.com" &&
-                    url.path.startsWith("/$repository/releases/download/")) { "Некорректная ссылка обновления" }
+                    url.path == "/$repository/releases/download/$tag/$assetName") { "Некорректная ссылка обновления" }
                 val size = asset.getLong("size")
                 check(size in 1..MAX_APK_BYTES) { "Некорректный размер обновления" }
                 val digest = asset.optString("digest").takeIf { it.startsWith("sha256:") }
@@ -119,7 +141,7 @@ class ReleaseUpdater(
                 if (digest != null) check(digest.matches(Regex("[a-fA-F0-9]{64}"))) { "Некорректная контрольная сумма" }
                 return Release(tag, code, url, size, digest)
             }
-            error("В релизе ${tag.take(40)} пока нет lifelogger.apk")
+            error("В релизе ${tag.take(40)} пока нет $assetName")
         } finally {
             connection.disconnect()
         }
@@ -160,7 +182,13 @@ class ReleaseUpdater(
                 check(info.longVersionCode == release.code) { "Версия APK не совпадает с тегом релиза" }
                 val apk = File(directory, "release-${release.code}.apk")
                 check(temporary.renameTo(apk)) { "Не удалось сохранить обновление" }
-                ui { requestInstall(apk) }
+                preferences.edit().putString("ready-apk", apk.name).apply()
+                ui {
+                    if (canPresent()) {
+                        preferences.edit().remove("ready-apk").apply()
+                        requestInstall(apk)
+                    }
+                }
             } catch (error: Exception) {
                 ui { message(error.message ?: "Не удалось скачать обновление") }
             } finally {
@@ -178,10 +206,16 @@ class ReleaseUpdater(
     @Suppress("DEPRECATION")
     private fun verifyPackage(apk: File): PackageInfo {
         check(apk.isFile && apk.length() in 1..MAX_APK_BYTES) { "Файл обновления не найден" }
-        val candidate = activity.packageManager.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+        val candidate = activity.packageManager.getPackageArchiveInfo(
+            apk.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_CONFIGURATIONS
+        )
             ?: error("APK повреждён или не поддерживается")
         val installed = installedPackage()
         check(candidate.packageName == installed.packageName) { "APK предназначен для другого приложения" }
+        val requiresWatch = candidate.reqFeatures.orEmpty().any {
+            it.name == PackageManager.FEATURE_WATCH && it.flags and FeatureInfo.FLAG_REQUIRED != 0
+        }
+        check(requiresWatch == watch) { "APK предназначен для другого устройства" }
         check(candidate.longVersionCode > installed.longVersionCode) { "Версия APK не новее установленной" }
         fun signers(info: PackageInfo): Set<String> = info.signingInfo?.apkContentsSigners.orEmpty().map {
             MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).joinToString("") { byte -> "%02x".format(byte) }
@@ -200,10 +234,11 @@ class ReleaseUpdater(
             launchInstaller(apk)
         } else {
             AlertDialog.Builder(activity)
-                .setTitle("Разрешение на установку")
-                .setMessage("Разрешите LifeLogger устанавливать обновления в следующем окне Android. Затем Android отдельно запросит подтверждение установки.")
+                .setTitle(if (watch) "Установка APK" else "Разрешение на установку")
+                .setMessage(if (watch) "Разрешите установку." else
+                    "Разрешите LifeLogger устанавливать обновления в следующем окне Android. Затем Android отдельно запросит подтверждение установки.")
                 .setNegativeButton("Отмена", null)
-                .setPositiveButton("Открыть настройки") { _, _ ->
+                .setPositiveButton(if (watch) "Настройки" else "Открыть настройки") { _, _ ->
                     try {
                         preferences.edit().putString("pending-apk", apk.name).apply()
                         activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")))
@@ -215,7 +250,7 @@ class ReleaseUpdater(
         }
     }
 
-    @Suppress("DEPRECATION") // System installer confirmation works on Android 12+ with content URIs.
+    @Suppress("DEPRECATION") // Use the system confirmation with a temporary content URI grant.
     private fun launchInstaller(apk: File) {
         try {
             val uri = Uri.Builder().scheme("content").authority("${activity.packageName}.updates").appendPath(apk.name).build()
