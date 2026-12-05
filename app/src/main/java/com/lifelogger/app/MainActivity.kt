@@ -27,7 +27,6 @@ import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.DocumentsContract
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
@@ -62,6 +61,8 @@ import java.util.concurrent.TimeUnit
 import com.lifelogger.storage.EncryptedRecorder
 import com.lifelogger.storage.EncryptedSpool
 import com.lifelogger.storage.Mp3Encoder
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
 import javax.crypto.Cipher
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -76,8 +77,7 @@ class MainActivity : Activity() {
     private lateinit var content: LinearLayout
     private lateinit var scroll: ScrollView
     private var feedScroll = 0
-    private var backupFromFeed = false
-    private val preferences by lazy { getSharedPreferences("journal-ui", MODE_PRIVATE) }
+    private val driveBackup by lazy { DriveBackup(applicationContext) }
     private val polza by lazy { PolzaSettings(applicationContext) }
     private val locale = Locale.forLanguageTag("ru-RU")
     private val dayFormat = DateTimeFormatter.ofPattern("d MMMM", locale)
@@ -117,7 +117,7 @@ class MainActivity : Activity() {
     private var busy = false
     private var picker: Int? = null
     private var documentTransfer: DocumentTransfer? = null
-    private var restoreSelection: File? = null
+    private var restoreSelection: List<File> = emptyList()
     @Volatile private var generation = 0
     private var foreground = false
     private var playback: MediaPlayer? = null
@@ -167,12 +167,13 @@ class MainActivity : Activity() {
                 File(cacheDir, "widget-recordings").deleteRecursively()
                 cacheDir.listFiles { file ->
                     file.name.startsWith("journal-recording-") ||
-                        (file.extension == "sealed" && (file.name.startsWith("lifelogger-document-") ||
-                            file.name.startsWith("lifelogger-backup-")))
+                        (file.extension == "sealed" && file.name.startsWith("lifelogger-document-")) ||
+                        file.name.startsWith("journal-restore-")
                 }?.forEach { it.delete() }
             }
         }
         vault = Vault(applicationContext)
+        worker.execute { runCatching { driveBackup.schedule() } }
         needsPinMigration = vault.needsPinMigration()
         audio = JournalAudio(applicationContext)
         updater = ReleaseUpdater(this, BuildConfig.GITHUB_REPOSITORY)
@@ -210,7 +211,7 @@ class MainActivity : Activity() {
         generation++
         clearDevicePrompt()
         cancelDocumentTransfer()
-        restoreSelection?.delete()
+        restoreSelection.forEach { it.delete() }
         AudioInbox.removeListener(audioInboxListener)
         handler.removeCallbacks(lockWhilePicking)
         handler.removeCallbacks(recordingTick)
@@ -234,7 +235,7 @@ class MainActivity : Activity() {
             Screen.EDITOR -> confirmDiscard()
             Screen.SETTINGS, Screen.ENTRY -> showFeed()
             Screen.SPEECH -> showSettings()
-            Screen.BACKUP -> closeBackup()
+            Screen.BACKUP -> showSettings()
             Screen.RESTORE -> closeRestore()
             Screen.FEED -> lock()
             Screen.LOCK -> super.onBackPressed()
@@ -592,9 +593,6 @@ class MainActivity : Activity() {
                 }
                 add(View(this), height = dp(16))
             }
-            if (entries.isNotEmpty() && backupReminderDue()) {
-                add(button("Сделать свежую копию") { showBackup(fromFeed = true) })
-            }
             val previousScroll = feedScroll
             feed.post { if (scroll === feed) feed.scrollTo(0, previousScroll) }
         }
@@ -645,9 +643,6 @@ class MainActivity : Activity() {
         addTranscriptionAvailability(entry)
         addFooter(button("Редактировать", true) { openEditor(entry, fromFeed = false) })
     }
-
-    private fun backupReminderDue() =
-        System.currentTimeMillis() - preferences.getLong("export_time", 0) > 7 * 86_400_000L
 
     private fun openEditor(entry: JournalEntry, fromFeed: Boolean, original: JournalEntry? = entry) {
         draft = entry
@@ -1145,10 +1140,7 @@ class MainActivity : Activity() {
         addBar("Дневник", ::showFeed)
         add(display("Настройки", 32), 20)
         add(heading("Данные и доступ", 19), 8)
-        val last = lastBackup()
-        add(settingsRow("Резервная копия", last?.let { "Сохранена $it" } ?: "Копий пока нет") {
-            showBackup(fromFeed = false)
-        }, 8)
+        add(settingsRow("Резервное копирование", driveBackup.folderName ?: "Google Drive не подключён", ::showBackup), 8)
         add(settingsRow("Заблокировать дневник", action = ::lock), 16)
         add(heading("Голосовые заметки", 19), 8)
         add(settingsRow("Распознавание речи", if (polza.connected) "Polza.ai · облако" else "Polza.ai не подключён", ::showSpeech), 16)
@@ -1177,33 +1169,78 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    private fun lastBackup(): String? {
-        val stamp = preferences.getLong("export_time", 0)
-        if (stamp == 0L) return null
-        val date = Instant.ofEpochMilli(stamp).atZone(ZoneId.systemDefault())
-        return "${date.format(fullDateFormat)}, ${date.format(timeFormat)}"
-    }
-
-    private fun showBackup(fromFeed: Boolean, error: String? = null, exported: Boolean = false) {
-        backupFromFeed = fromFeed
+    private fun showBackup() {
         layout(Screen.BACKUP)
-        addBar(if (fromFeed) "Дневник" else "Данные и доступ", ::closeBackup)
-        add(display("Резервная копия", 32), 16)
-        val last = lastBackup()
-        if (error != null) add(info("Не удалось создать копию", error, error = true), 12)
-        if (exported) add(info("Копия сохранена", "Файл записан в выбранную папку."), 12)
-        add(if (last == null) info("Копий пока нет", "Сохраните файл отдельно от телефона.")
-            else info("Последняя сохранённая копия", last), 16)
-        add(heading("Что сохраняется", 19), 6)
-        add(text("Записи и вложения в одном зашифрованном файле .lifelog. Для открытия нужен мастер-пароль.", 16, mutedColor), 16)
-        add(heading("Куда сохранить", 19), 6)
-        add(text("Место выбирается в системном окне Android. Google Drive появится, если доступен как файловый провайдер.", 16, mutedColor), 16)
-        add(info("Храните несколько датированных файлов", "Дата последнего экспорта указывает, когда файл был сохранён."), 12)
-        addFooter(button("Экспортировать .lifelog", true) { launchPicker(EXPORT, "application/octet-stream") })
+        addBar("Настройки", ::showSettings)
+        add(display("Резервное копирование", 32), 16)
+        val folder = driveBackup.folderName
+        if (folder != null) {
+            add(info("Папка в Google Drive", folder), 12)
+            val stamp = driveBackup.lastUpload
+            if (stamp != 0L) {
+                val date = Instant.ofEpochMilli(stamp).atZone(ZoneId.systemDefault())
+                add(info("Последняя выгрузка", "${date.format(fullDateFormat)}, ${date.format(timeFormat)}"), 12)
+            }
+        }
+        driveBackup.status?.let { add(info("Состояние", it, error = true), 12) }
+        add(text("Дневник сохраняется в фоне по месяцам. Для открытия ZIP нужен мастер-пароль.", 16, mutedColor), 16)
+        if (folder == null) {
+            add(text("Для выгрузки при закрытом дневнике мастер-пароль хранится на этом телефоне в зашифрованном виде.",
+                14, mutedColor), 12)
+        }
+        add(button(if (folder == null) "Подключить Google Drive" else "Выбрать другую папку", true, ::pickDriveFolder))
+        if (folder != null) {
+            add(button("Отключить Google Drive") {
+                work({ driveBackup.disconnect() }) { showBackup() }
+            }, 8)
+        }
     }
 
-    private fun closeBackup() {
-        if (backupFromFeed) showFeed() else showSettings()
+    private fun pickDriveFolder() {
+        if (busy) return
+        val expected = generation
+        busy = true
+        Identity.getAuthorizationClient(this).authorize(DriveBackup.authorization())
+            .addOnCompleteListener(this) { task ->
+                if (expected != generation || screen != Screen.BACKUP) return@addOnCompleteListener
+                busy = false
+                val result = task.takeIf { it.isSuccessful }?.result
+                if (result == null) {
+                    message("Не удалось подключить Google Drive.")
+                } else if (result.hasResolution()) {
+                    try {
+                        picker = DRIVE_FOLDER
+                        startIntentSenderForResult(checkNotNull(result.pendingIntent).intentSender,
+                            DRIVE_FOLDER, null, 0, 0, 0)
+                    } catch (_: Exception) {
+                        picker = null
+                        message("Не удалось открыть выбор папки Google Drive.")
+                    }
+                } else {
+                    selectDriveFolder(result)
+                }
+            }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun selectDriveFolder(result: AuthorizationResult) {
+        val picked = result.tokenResponseParams?.getString("picked_file_ids")
+        val account = result.toGoogleSignInAccount()?.account?.name
+        val token = result.accessToken
+        if (picked.isNullOrBlank() || token.isNullOrBlank()) {
+            message("Не удалось получить доступ к выбранной папке.")
+            return
+        }
+        work({ DriveBackupApi(token).folder(picked, account) }) { folder ->
+            askForMaster("Мастер-пароль для ZIP-копий") { password ->
+                work({
+                    try {
+                        vault.checkMasterPassword(password)
+                        driveBackup.connect(folder, password, vault.backupZone())
+                    } finally { wipe(password) }
+                }) { showBackup() }
+            }
+        }
     }
 
     private fun showSpeech() {
@@ -1242,26 +1279,25 @@ class MainActivity : Activity() {
             }.show()
     }
 
-    private fun showRestore(file: File? = null, filename: String? = null, failed: Boolean = false) {
+    private fun showRestore(files: List<File> = emptyList(), failed: Boolean = false) {
         if (vault.isInitialized) {
             showGate()
             return
         }
-        if (restoreSelection != file) restoreSelection?.delete()
-        restoreSelection = file
+        if (restoreSelection != files) restoreSelection.forEach { it.delete() }
+        restoreSelection = files
         layout(Screen.RESTORE)
         addBar("Первый запуск", ::closeRestore)
-        add(label(if (file == null) "ШАГ 1 ИЗ 2 · ФАЙЛ" else "ШАГ 2 ИЗ 2 · ПАРОЛЬ"), 6)
         add(display("Восстановить дневник", 32), 12)
-        add(text("Доступно до настройки дневника. Перед восстановлением проверим файл целиком.", 16, mutedColor), 16)
-        if (file == null) {
-            addFooter(button("Выбрать файл .lifelog", true) { launchPicker(RESTORE, "application/octet-stream") })
+        add(text("Выберите ZIP-архивы нужных месяцев. Дневник откроется после проверки всех выбранных архивов.", 16, mutedColor), 16)
+        if (files.isEmpty()) {
+            addFooter(button("Выбрать ZIP-архивы", true) { launchPicker(RESTORE, "application/zip") })
             return
         }
-        add(info("Выбран файл", filename ?: "Резервная копия .lifelog"), 16)
+        add(info("Выбрано ZIP-архивов", files.size.toString()), 16)
         val field = field("", secret = true)
         addPasswordField(content, "Мастер-пароль", field)
-        if (failed) add(info("Копия не открылась", "Проверьте мастер-пароль или выберите другой файл. Данные не изменены.", error = true), 12)
+        if (failed) add(info("Копия не открылась", "Проверьте мастер-пароль и выберите по одному архиву каждого месяца.", error = true), 12)
         val actions = column()
         actions.addView(button("Проверить и восстановить", true) {
             if (field.length() == 0) {
@@ -1271,32 +1307,28 @@ class MainActivity : Activity() {
             val password = takeSecret(field)
             val checkActive = sessionCheck()
             authenticateDevice(binding = true, secret = password, successMessage = "Дневник восстановлен.",
-                onFailure = { showRestore(file, filename, failed = true) }) { cipher ->
-                EncryptedSpool.open(file).use { vault.restoreBackup(it, password, cipher, checkActive) }
-                file.delete()
+                onFailure = { showRestore(files, failed = true) }) { cipher ->
+                vault.restoreBackups(files, password, cipher, checkActive)
+                files.forEach { it.delete() }
             }
         })
-        actions.addView(button("Выбрать другой файл") { launchPicker(RESTORE, "application/octet-stream") },
+        actions.addView(button("Выбрать другие архивы") { launchPicker(RESTORE, "application/zip") },
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         addFooter(actions)
     }
 
     private fun closeRestore() {
-        restoreSelection?.delete()
-        restoreSelection = null
+        restoreSelection.forEach { it.delete() }
+        restoreSelection = emptyList()
         showGate()
     }
 
     private fun launchPicker(code: Int, mime: String) {
         if (busy || importing || transcribing || audio.isRecording) return
-        val action = if (code == EXPORT) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT
-        val request = Intent(action).apply {
+        val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = if (code == RESTORE) "*/*" else mime
-            if (code == EXPORT) {
-                val stamp = java.time.LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmmss"))
-                putExtra(Intent.EXTRA_TITLE, "Дневник_$stamp.lifelog")
-            }
+            if (code == RESTORE) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
         try {
             picker = code
@@ -1321,14 +1353,22 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (code == DRIVE_FOLDER && screen == Screen.BACKUP) {
+            val authorization = runCatching { Identity.getAuthorizationClient(this)
+                .getAuthorizationResultFromIntent(data) }.getOrNull()
+            if (authorization == null) message("Не удалось получить доступ к папке.")
+            else selectDriveFolder(authorization)
+            return
+        }
+        if (code == RESTORE && screen == Screen.RESTORE && !vault.isInitialized) {
+            val clips = data?.clipData
+            val uris = if (clips != null) List(clips.itemCount) { clips.getItemAt(it).uri }.distinct()
+                else listOfNotNull(data?.data)
+            if (uris.isNotEmpty()) stageRestoreArchives(uris)
+            return
+        }
         val uri = data?.data ?: return
         when (code) {
-            EXPORT -> if (screen == Screen.BACKUP) exportBackup(uri)
-            RESTORE -> if (screen == Screen.RESTORE && !vault.isInitialized) {
-                readDocument(uri, MAX_BACKUP_DOCUMENT, "Резервная копия .lifelog", null) {
-                    showRestore(it.file, it.name)
-                }
-            }
             IMAGE, AUDIO -> if (screen == Screen.EDITOR) {
                 val group = if (code == IMAGE) "image/" else "audio/"
                 val fallback = if (code == IMAGE) "Изображение" else "Аудио"
@@ -1360,59 +1400,28 @@ class MainActivity : Activity() {
         }, completed = completed)
     }
 
-    private fun exportBackup(uri: Uri) {
-        val fromFeed = backupFromFeed
-        val onFailure = {
-            showBackup(fromFeed, error = "Файл не сохранён. Проверьте пароль, доступ к выбранной папке и состояние записей. Сохраните прежние копии.")
-        }
-        askForMaster("Экспорт дневника", onAbandoned = { discardDocument(uri) }) { password ->
-            val checkActive = sessionCheck()
-            work({
-                var copy: File? = null
-                try {
-                    val file = File.createTempFile("lifelogger-backup-", ".sealed", cacheDir)
-                    copy = file
-                    file.outputStream().use { vault.exportBackup(it, password, checkActive) }
-                    file
-                } catch (error: Throwable) {
-                    copy?.delete()
-                    discardDocument(uri)
-                    throw error
-                } finally { wipe(password) }
-            }, onFailure = onFailure, onStale = {
-                it.delete()
-                discardDocument(uri)
-            }, showErrorToast = false) { copy ->
-                documentWork({ transfer ->
-                    try {
-                        transfer.publish(uri, copy)
-                    } catch (error: Throwable) {
-                        discardDocument(uri)
-                        throw error
-                    } finally {
-                        copy.delete()
-                    }
-                }, onRejected = { copy.delete() }, onFailure = {
-                    discardDocument(uri)
-                    onFailure()
-                }) {
-                    preferences.edit().putLong("export_time", System.currentTimeMillis()).apply()
-                    showBackup(fromFeed, exported = true)
+    private fun stageRestoreArchives(uris: List<Uri>) {
+        documentWork({ transfer ->
+            val files = mutableListOf<File>()
+            try {
+                for (uri in uris) {
+                    val file = File.createTempFile("journal-restore-", ".zip", cacheDir)
+                    files += file
+                    transfer.receiveArchive(uri, file, MAX_BACKUP_DOCUMENT)
                 }
+                files.toList()
+            } catch (error: Throwable) {
+                files.forEach { it.delete() }
+                throw error
             }
-        }
+        }, onStale = { files -> files.forEach { it.delete() } }, onFailure = {
+            message("Не удалось прочитать выбранные ZIP-архивы.")
+        }) { showRestore(it) }
     }
 
     private fun sessionCheck(): () -> Unit {
         val expected = generation
         return { check(expected == generation) { "Операция отменена при блокировке дневника." } }
-    }
-
-    private fun discardDocument(uri: Uri) {
-        if (uri.scheme != android.content.ContentResolver.SCHEME_CONTENT) return
-        stopProvider {
-            runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
-        }
     }
 
     private fun cancelDocumentTransfer() {
@@ -1499,8 +1508,8 @@ class MainActivity : Activity() {
     private fun lock() {
         clearDevicePrompt()
         cancelDocumentTransfer()
-        restoreSelection?.delete()
-        restoreSelection = null
+        restoreSelection.forEach { it.delete() }
+        restoreSelection = emptyList()
         if (locking) return
         if (screen == Screen.LOCK && !busy) {
             secretDialog?.dismiss()
@@ -1823,7 +1832,7 @@ class MainActivity : Activity() {
         const val RECORDING_NAME = "Голосовая запись.mp3"
         const val RECORDING_MIME = Mp3Encoder.MIME
         const val POLZA_QR = 15
-        const val EXPORT = 10
+        const val DRIVE_FOLDER = 16
         const val RESTORE = 11
         const val IMAGE = 12
         const val AUDIO = 13

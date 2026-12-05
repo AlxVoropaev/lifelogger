@@ -50,7 +50,13 @@ internal class DocumentTransfer(private val resolver: ContentResolver) {
         return resolver.getType(uri)
     }
 
-    fun receive(uri: Uri, target: File, maxBytes: Long) {
+    fun receive(uri: Uri, target: File, maxBytes: Long) =
+        receive(uri) { input -> EncryptedSpool.write(target) { copy(input, it, maxBytes) } }
+
+    fun receiveArchive(uri: Uri, target: File, maxBytes: Long) =
+        receive(uri) { input -> target.outputStream().use { copy(input, it, maxBytes) } }
+
+    private fun receive(uri: Uri, read: (InputStream) -> Unit) {
         validate(uri)
         val asset = requireNotNull(resolver.openAssetFileDescriptor(uri, "r", signal)) {
             "Не удалось открыть документ."
@@ -59,26 +65,7 @@ internal class DocumentTransfer(private val resolver: ContentResolver) {
         try {
             asset.use {
                 ensureActive()
-                it.createInputStream().use { input ->
-                    EncryptedSpool.write(target) { output -> copy(input, output, maxBytes) }
-                }
-            }
-        } finally { descriptor = null }
-        ensureActive()
-    }
-
-    fun publish(uri: Uri, source: File) {
-        validate(uri)
-        val asset = requireNotNull(resolver.openAssetFileDescriptor(uri, "wt", signal)) {
-            "Не удалось открыть файл копии."
-        }
-        descriptor = asset.parcelFileDescriptor
-        try {
-            asset.use {
-                ensureActive()
-                it.createOutputStream().use { output ->
-                    source.inputStream().use { input -> copy(input, output, source.length()) }
-                }
+                it.createInputStream().use(read)
             }
         } finally { descriptor = null }
         ensureActive()

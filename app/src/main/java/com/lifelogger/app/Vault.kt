@@ -14,6 +14,8 @@ import org.json.JSONObject
 import java.io.*
 import java.security.KeyStore
 import java.security.SecureRandom
+import java.time.YearMonth
+import java.time.ZoneId
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -211,11 +213,8 @@ class Vault(context: Context) {
     }
 
     private fun readEntryFile(target: AtomicFile, id: String): JournalEntry {
-        val encoded = readAtomic(target, MAX_ENTRY_BYTES + 128)
-        val plain = decryptSmall(encoded, currentKey(), "entry:$id")
-        try {
-            return parseEntry(JSONObject(String(plain, Charsets.UTF_8))).also { require(it.id == id) }
-        } finally { plain.fill(0) }
+        val encoded = readAtomic(target, MAX_ENCRYPTED_ENTRY_BYTES)
+        return decodeEntry(encoded, id, currentKey())
     }
 
     @Synchronized fun saveEntry(entry: JournalEntry) {
@@ -239,7 +238,7 @@ class Vault(context: Context) {
     @Synchronized internal fun readDraft(): JournalDraft? {
         val target = AtomicFile(File(dataDirectory(), DRAFT_FILE))
         if (!target.baseFile.exists() && !File(target.baseFile.path + ".bak").exists()) return null
-        val encoded = readAtomic(target, MAX_ENTRY_BYTES + 128)
+        val encoded = readAtomic(target, MAX_ENCRYPTED_ENTRY_BYTES)
         val plain = decryptSmall(encoded, currentKey(), DRAFT_SCOPE)
         try {
             val json = JSONObject(String(plain, Charsets.UTF_8))
@@ -485,143 +484,128 @@ class Vault(context: Context) {
         }
     }
 
-    /** Verifies the supplied master password, then writes a portable encrypted snapshot. */
-    @Synchronized fun exportBackup(
-        output: OutputStream, masterPassword: CharArray, checkActive: () -> Unit = {}
-    ) {
-        checkActive()
-        val c = config ?: throw VaultException("Хранилище заблокировано")
-        val verified = masterKey(c, masterPassword)
-        try { require(java.security.MessageDigest.isEqual(verified, dataKey)) { "Неверный мастер-пароль" } }
-        finally { verified.fill(0) }
-        exportBackup(output, checkActive)
+    @Synchronized internal fun checkMasterPassword(password: CharArray) {
+        masterKey(readConfig(), password).fill(0)
     }
 
-    /**
-     * Portable password-encrypted stream using the existing master-password wrapper.
-     * An unlocked session can snapshot without retaining or asking for the master password.
-     * The caller owns [output] and must publish it only after successful return.
-     */
-    @Synchronized fun exportBackup(output: OutputStream, checkActive: () -> Unit = {}) {
-        val c = config ?: throw VaultException("Хранилище заблокировано")
-        val snapshot = readEntries(checkActive)
-        require(snapshot.corruptEntryCount == 0) { "Есть повреждённые записи; копия не создана, чтобы не потерять их незаметно" }
-        val header = DataOutputStream(output)
-        header.write(BACKUP_MAGIC)
-        header.writeInt(c.getInt("iterations"))
-        header.write(unbase64(c.getString("masterSalt")))
-        writeSized(header, unbase64(c.getString("masterWrap")), 128)
-        val encrypted = ChunkOutput(output, currentKey(), "portable-backup-v1", random)
-        val records = DataOutputStream(encrypted)
-        val entries = snapshot.entries
-        require(entries.size <= MAX_ENTRIES) { "Слишком много записей" }
-        records.writeInt(entries.size)
-        entries.forEach {
-            checkActive()
-            writeSized(records, entryJson(it).toString().toByteArray(Charsets.UTF_8), MAX_ENTRY_BYTES)
-        }
-        val attachments = entries.flatMap { it.attachments }.distinctBy { it.id }
-        require(attachments.size <= MAX_BACKUP_ATTACHMENTS)
-        require(attachments.sumOf { it.size } <= MAX_BACKUP_BYTES) { "Резервная копия превышает 1 ТБ" }
-        records.writeInt(attachments.size)
-        attachments.forEach { attachment ->
-            checkActive()
-            writeSized(records, attachmentJson(attachment).toString().toByteArray(Charsets.UTF_8), MAX_METADATA_BYTES)
-            records.writeLong(attachment.size)
-            FileInputStream(File(dataDirectory(), "${attachment.id}.blob")).use { raw ->
-                val count = copyLimited(ChunkInput(raw, currentKey(), "attachment:${attachment.id}"), records, MAX_ATTACHMENT_BYTES, checkActive)
-                require(count == attachment.size) { "Вложение повреждено" }
-            }
-        }
-        encrypted.finish()
-        output.flush()
+    @Synchronized internal fun backupZone(): ZoneId {
+        val c = readConfig()
+        val saved = c.optString("backupZone")
+        if (saved.isNotEmpty()) return ZoneId.of(saved)
+        val zone = ZoneId.systemDefault()
+        c.put("backupZone", zone.id)
+        writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
+        config = c
+        return zone
     }
 
-    /**
-     * Imports only into an uninitialized vault. Everything is verified in an encrypted staging
-     * directory first; metadata is published last. Wrong passwords/truncation never replace data.
-     */
-    @Synchronized fun restoreBackup(
-        input: InputStream, masterPassword: CharArray, deviceCipher: Cipher, checkActive: () -> Unit = {}
+    @Synchronized internal fun backupSnapshot(zone: ZoneId, checkActive: () -> Unit): VaultBackupSnapshot {
+        val folder = dataDirectory()
+        val files = checkNotNull(folder.listFiles())
+        val records = files.mapNotNull { file ->
+            val name = file.name.removeSuffix(".bak")
+            if (name.endsWith(".entry")) name.removeSuffix(".entry") else null
+        }.distinct().sorted().map { id ->
+            checkActive()
+            validId(id)
+            val bytes = readAtomic(AtomicFile(File(folder, "$id.entry")), MAX_ENCRYPTED_ENTRY_BYTES)
+            val entry = decodeEntry(bytes, id, currentKey())
+            BackupRecord(entry.id, entry.timestamp, entry.attachments, backupDigest(bytes))
+        }
+        check(records.size <= MAX_ENTRIES)
+        val c = checkNotNull(config)
+        val wrap = JSONObject().put("iterations", c.getInt("iterations"))
+            .put("masterSalt", c.getString("masterSalt")).put("masterWrap", c.getString("masterWrap"))
+        val restored = c.optJSONObject("restoredFingerprints")
+        return VaultBackupSnapshot(folder, wrap, checkNotNull(dataKey).copyOf(), zone, records,
+            c.getString("directory"),
+            restored?.keys()?.asSequence()?.associateWith { restored.getString(it) }.orEmpty())
+    }
+
+    /** Verify every selected month before publishing the local vault. */
+    @Synchronized internal fun restoreBackups(
+        archives: List<File>, masterPassword: CharArray, deviceCipher: Cipher, checkActive: () -> Unit = {}
     ) {
-        checkActive()
-        require(!isInitialized) { "Восстановление возможно только в пустое хранилище. Текущие записи сохранены." }
+        require(!isInitialized && archives.isNotEmpty())
         validateMaster(masterPassword)
-        val raw = DataInputStream(input)
-        val magic = ByteArray(BACKUP_MAGIC.size).also { raw.readFully(it) }
-        require(magic.contentEquals(BACKUP_MAGIC)) { "Это не резервная копия Lifelogger" }
-        val iterations = raw.readInt()
-        require(iterations in MIN_ITERATIONS..MAX_ITERATIONS) { "Неподдерживаемые параметры шифрования" }
-        val salt = ByteArray(16).also { raw.readFully(it) }
-        val kek = derive(masterPassword, salt, iterations)
-        val backupKey = try {
-            decryptSmall(readSized(raw, 128), SecretKeySpec(kek, "AES"), "master-key").also { require(it.size == 32) }
-        } catch (e: Exception) { throw VaultException("Неверный мастер-пароль или повреждена копия", e) }
-        finally { kek.fill(0) }
-        val localKey = randomBytes(32)
         val directory = "data-${UUID.randomUUID()}"
         if (root.mkdirs()) syncDirectory(app.noBackupFilesDir)
         val staging = File(root, directory).apply { check(mkdirs()) }
+        var restoredKey: ByteArray? = null
+        var restoredZone: ZoneId? = null
         var committed = false
         try {
-            val c = makeConfig(localKey, directory, masterPassword, deviceCipher)
-            val records = DataInputStream(ChunkInput(input, SecretKeySpec(backupKey, "AES"), "portable-backup-v1"))
-            val entryCount = records.readInt().also { require(it in 0..MAX_ENTRIES) }
-            val referencedAttachments = HashMap<String, Attachment>()
-            val ids = HashSet<String>()
-            repeat(entryCount) {
-                checkActive()
-                val bytes = readSized(records, MAX_ENTRY_BYTES)
+            val months = HashSet<YearMonth>()
+            val fingerprints = JSONObject()
+            val references = HashMap<String, String>()
+            for (file in archives) {
+                val archive = MonthlyBackupArchive.open(file, masterPassword)
+                require(restoredZone == null || restoredZone == archive.zone) { "Архивы используют разные часовые пояса" }
+                restoredZone = archive.zone
+                val key = masterKey(archive.wrapper, masterPassword)
                 try {
-                    val entry = parseEntry(JSONObject(String(bytes, Charsets.UTF_8)))
-                    require(ids.add(entry.id)) { "Повторяющийся идентификатор записи" }
-                    entry.attachments.forEach { attachment ->
-                        val previous = referencedAttachments.put(attachment.id, attachment)
-                        require(previous == null || previous == attachment) { "Несовпадающие описания вложения" }
+                    val previousKey = restoredKey
+                    require(previousKey == null || java.security.MessageDigest.isEqual(previousKey, key)) {
+                        "Выберите архивы одного дневника"
                     }
-                    require(referencedAttachments.size <= MAX_BACKUP_ATTACHMENTS)
-                    writeAtomic(AtomicFile(File(staging, "${entry.id}.entry")), encryptSmall(bytes, SecretKeySpec(localKey, "AES"), "entry:${entry.id}"))
-                } finally { bytes.fill(0) }
-            }
-            val attachmentCount = records.readInt().also { require(it in 0..MAX_BACKUP_ATTACHMENTS) }
-            val attachments = HashMap<String, Attachment>()
-            var totalBytes = 0L
-            repeat(attachmentCount) {
-                checkActive()
-                val attachment = parseAttachment(JSONObject(String(readSized(records, MAX_METADATA_BYTES), Charsets.UTF_8)))
-                require(attachments.put(attachment.id, attachment) == null) { "Повторяющееся вложение" }
-                val size = records.readLong()
-                require(size == attachment.size && size in 0..MAX_ATTACHMENT_BYTES)
-                totalBytes += size
-                require(totalBytes <= MAX_BACKUP_BYTES) { "Резервная копия превышает 1 ТБ" }
-                require(staging.usableSpace > size + size / 1000 + 16 * 1024 * 1024) { "Недостаточно места для восстановления вложения" }
-                val target = AtomicFile(File(staging, "${attachment.id}.blob"))
-                target.writeChecked { file ->
-                    val encrypted = ChunkOutput(file, SecretKeySpec(localKey, "AES"), "attachment:${attachment.id}", random)
-                    copyExactly(records, encrypted, size, checkActive)
-                    encrypted.finish()
+                    require(months.add(archive.month)) { "Выберите один архив на каждый месяц" }
+                    fingerprints.put(archive.month.toString(), backupFingerprint(
+                        archive.hashes.toSortedMap().filterKeys { it.endsWith(".entry") }.values))
+                    val cipherKey = SecretKeySpec(key, "AES")
+                    val attachments = HashMap<String, Attachment>()
+                    for ((name, hash) in archive.hashes.filterKeys { it.endsWith(".entry") }) {
+                        checkActive()
+                        val id = name.removeSuffix(".entry")
+                        val encoded = archive.readEntry(name, hash, MAX_ENCRYPTED_ENTRY_BYTES)
+                        val entry = decodeEntry(encoded, id, cipherKey)
+                        require(backupMonth(entry.timestamp, archive.zone) == archive.month)
+                        val target = File(staging, name)
+                        require(!target.exists()) { "Повторяющаяся запись" }
+                        writeAtomic(AtomicFile(target), encoded)
+                        for (item in entry.attachments) {
+                            require(attachments.put(item.id, item).let { it == null || it == item })
+                        }
+                    }
+                    require(archive.hashes.keys.filter { it.endsWith(".blob") }.toSet() ==
+                        attachments.keys.map { "$it.blob" }.toSet())
+                    for ((id, item) in attachments) {
+                        checkActive()
+                        val name = "$id.blob"
+                        val digest = archive.hashes.getValue(name)
+                        require(references.put(id, digest).let { it == null || it == digest })
+                        val target = File(staging, name)
+                        val candidate = if (target.exists()) File(staging, "$id.duplicate") else target
+                        archive.extract(name, digest, candidate, maxEncryptedBlob(item.size), checkActive)
+                        candidate.inputStream().use { raw ->
+                            require(copyLimited(ChunkInput(raw, cipherKey, "attachment:$id"), discardBackupBytes,
+                                item.size, checkActive) == item.size)
+                        }
+                        if (candidate != target) {
+                            require(candidate.delete())
+                        }
+                    }
+                    if (previousKey == null) restoredKey = key.copyOf()
+                } finally {
+                    key.fill(0)
                 }
             }
-            // Reading EOF verifies the final authenticated chunk, so truncation is never accepted.
-            require(records.read() == -1) { "Лишние данные в резервной копии" }
-            referencedAttachments.values.forEach { require(attachments[it.id] == it) { "В резервной копии отсутствует вложение" } }
             checkActive()
+            val key = checkNotNull(restoredKey)
+            val c = makeConfig(key, directory, masterPassword, deviceCipher)
+                .put("backupZone", checkNotNull(restoredZone).id).put("restoredFingerprints", fingerprints)
             try {
                 writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
                 committed = true
             } catch (error: PublishedWriteException) {
-                committed = true // The metadata can already reference staging.
+                committed = true
                 throw error
             }
             lock()
             config = c
-            dataKey = localKey.copyOf()
+            dataKey = key.copyOf()
             clearPinFailures()
-        } catch (e: Exception) {
-            throw VaultException("Не удалось восстановить копию: неверный пароль, повреждённый или неподдерживаемый файл. Текущие данные не изменены.", e)
         } finally {
-            backupKey.fill(0)
-            localKey.fill(0)
+            restoredKey?.fill(0)
             if (!committed) staging.deleteRecursively()
         }
     }
@@ -699,16 +683,14 @@ class Vault(context: Context) {
         private const val MIN_ITERATIONS = 100_000
         private const val MAX_ITERATIONS = 2_000_000
         private const val MAX_ENTRY_BYTES = 2 * 1024 * 1024
+        internal const val MAX_ENCRYPTED_ENTRY_BYTES = MAX_ENTRY_BYTES + 128
         private const val DRAFT_FILE = "editor.draft"
         private const val DRAFT_SCOPE = "editor-draft:v1"
         private const val MAX_METADATA_BYTES = 32 * 1024
         internal const val MAX_ATTACHMENT_BYTES = 512L * 1024 * 1024
-        private const val MAX_BACKUP_BYTES = 1024L * 1024 * 1024 * 1024
         private const val MAX_ENTRIES = 100_000
         private const val MAX_ATTACHMENTS = 100
-        private const val MAX_BACKUP_ATTACHMENTS = 100_000
         private const val CHUNK_SIZE = 64 * 1024
-        private val BACKUP_MAGIC = "LFLBACK1".toByteArray(Charsets.US_ASCII)
 
         private fun validatePin(pin: CharArray) = require(pin.size in 4..12 && pin.all { it in '0'..'9' }) { "PIN должен содержать от 4 до 12 цифр" }
         private fun validateMaster(master: CharArray) = require(master.size in 12..1024) { "Мастер-пароль должен содержать от 12 до 1024 символов" }
@@ -758,16 +740,6 @@ class Vault(context: Context) {
             return JournalEntry(j.getString("id"), j.getLong("timestamp"), j.getString("text"), j.optString("transcript"),
                 List(array.length()) { parseAttachment(array.getJSONObject(it)) }).also { validId(it.id) }
         }
-        private fun writeSized(out: DataOutputStream, bytes: ByteArray, limit: Int) {
-            require(bytes.size <= limit)
-            out.writeInt(bytes.size)
-            out.write(bytes)
-        }
-        private fun readSized(input: DataInputStream, limit: Int): ByteArray {
-            val size = input.readInt()
-            require(size in 0..limit)
-            return ByteArray(size).also { input.readFully(it) }
-        }
         private fun copyLimited(
             input: InputStream, output: OutputStream?, limit: Long, checkActive: () -> Unit = {}
         ): Long {
@@ -785,22 +757,15 @@ class Vault(context: Context) {
                 }
             } finally { buffer.fill(0) }
         }
-        private fun copyExactly(
-            input: InputStream, output: OutputStream, size: Long, checkActive: () -> Unit
-        ) {
-            val buffer = ByteArray(CHUNK_SIZE)
-            var remaining = size
+        private fun decodeEntry(encoded: ByteArray, id: String, key: SecretKey): JournalEntry {
+            val plain = decryptSmall(encoded, key, "entry:$id")
             try {
-                while (remaining > 0) {
-                    checkActive()
-                    val n = input.read(buffer, 0, min(buffer.size.toLong(), remaining).toInt())
-                    if (n == -1) throw EOFException("Обрезанная резервная копия")
-                    if (n == 0) continue
-                    output.write(buffer, 0, n)
-                    remaining -= n
-                }
-            } finally { buffer.fill(0) }
+                return parseEntry(JSONObject(String(plain, Charsets.UTF_8))).also { require(it.id == id) }
+            } finally { plain.fill(0) }
         }
+
+        internal fun maxEncryptedBlob(size: Long): Long =
+            12 + size + 20 * ((size + CHUNK_SIZE - 1) / CHUNK_SIZE + 1)
 
         // Give every stream its own key, so frequent large backups do not consume the data
         // key's AES-GCM nonce budget. The data key is uniformly random; HMAC is a keyed PRF.

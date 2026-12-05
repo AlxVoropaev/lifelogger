@@ -21,6 +21,9 @@ import java.nio.ByteOrder
 import java.nio.ShortBuffer
 import kotlin.math.sin
 import java.security.KeyStore
+import java.time.Instant
+import java.time.YearMonth
+import java.time.ZoneOffset
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -83,8 +86,8 @@ class VaultSmokeTest : Instrumentation() {
             }.toByteArray()
             val image = original.addAttachment(photo.inputStream(), "test.jpg", "image/jpeg")
             val voice = original.addAttachment(audio.inputStream(), "test.wav", "audio/wav")
-            val first = JournalEntry(text = "Первая запись", transcript = "Расшифровка", attachments = listOf(image, voice))
-            val second = JournalEntry(text = "Вторая запись")
+            val first = JournalEntry(timestamp = Instant.parse("2026-01-30T12:00:00Z").toEpochMilli(), text = "Первая запись", transcript = "Расшифровка", attachments = listOf(image, voice))
+            val second = JournalEntry(timestamp = Instant.parse("2026-02-01T00:00:00Z").toEpochMilli(), text = "Вторая запись")
             original.saveEntry(first)
             original.saveEntry(second)
             val draft = JournalDraft(
@@ -114,30 +117,41 @@ class VaultSmokeTest : Instrumentation() {
             check(runCatching { original.readDraft() }.isFailure)
             check(original.entries().toSet() == setOf(first, second))
             original.saveDraft(draft)
-            val backup = ByteArrayOutputStream().also { original.exportBackup(it, master) }.toByteArray()
+            fun archive(vault: Vault, month: YearMonth, filename: String): File =
+                File(base, filename).also { file ->
+                    vault.backupSnapshot(ZoneOffset.UTC) {}.use { it.writeMonth(month, file, master) }
+                }
+            val january = archive(original, YearMonth.of(2026, 1), "2026-01.zip")
+            val february = archive(original, YearMonth.of(2026, 2), "2026-02.zip")
+            val archives = listOf(january, february)
+            val backup = january.readBytes()
+            check(backup.take(4).toByteArray().contentEquals(byteArrayOf(80, 75, 3, 4)))
             val clearText = first.text.toByteArray().toString(Charsets.ISO_8859_1)
             check(!backup.toString(Charsets.ISO_8859_1).contains(clearText))
-            check(runCatching { restored.restoreBackup(backup.inputStream(), "wrong passphrase".toCharArray(), binding()) }.isFailure)
-            check(runCatching { restored.restoreBackup(backup.copyOf(backup.size - 1).inputStream(), master, binding()) }.isFailure)
-            val tampered = backup.copyOf().apply { this[size / 2] = (this[size / 2].toInt() xor 1).toByte() }
-            check(runCatching { restored.restoreBackup(tampered.inputStream(), master, binding()) }.isFailure)
+            check(runCatching { restored.restoreBackups(archives, "wrong passphrase".toCharArray(), binding()) }.isFailure)
+            val cut = File(base, "cut.zip").apply { writeBytes(backup.copyOf(backup.size - 32)) }
+            check(runCatching { restored.restoreBackups(listOf(february, cut), master, binding()) }.isFailure)
+            val tampered = File(base, "tampered.zip").apply {
+                writeBytes(backup.copyOf().apply { this[100] = (this[100].toInt() xor 1).toByte() })
+            }
+            check(runCatching { restored.restoreBackups(listOf(february, tampered), master, binding()) }.isFailure)
+            check(runCatching { restored.restoreBackups(listOf(january, january), master, binding()) }.isFailure)
             check(!restored.isInitialized)
-            val stagedBackup = File(base, "backup.sealed")
-            EncryptedSpool.write(stagedBackup) { it.write(backup) }
-            EncryptedSpool.open(stagedBackup).use { restored.restoreBackup(it, master, binding()) }
+            restored.restoreBackups(archives, master, binding())
             restored.lock()
             restored.unlockWithMaster(master)
             check(restored.entries().toSet() == setOf(first, second))
+            check(restored.backupZone() == ZoneOffset.UTC)
             check(restored.readDraft() == null)
             original.clearDraft()
             check(original.readDraft() == null)
             check(restored.openAttachment(image).use { it.readBytes() }.contentEquals(photo))
             check(restored.openAttachment(voice).use { it.readBytes() }.contentEquals(audio))
-            check(runCatching { restored.restoreBackup(backup.inputStream(), master, binding()) }.isFailure)
+            check(runCatching { restored.restoreBackups(archives, master, binding()) }.isFailure)
             val damaged = File(base, "restored-data").walkTopDown().single { it.name == "${first.id}.entry" }
             damaged.writeBytes(byteArrayOf(0))
             check(restored.readEntries() == VaultReadResult(listOf(second), 1))
-            check(runCatching { restored.exportBackup(ByteArrayOutputStream()) }.isFailure)
+            check(runCatching { restored.backupSnapshot(ZoneOffset.UTC) {}.close() }.isFailure)
             val watchContext = context("watch")
             val watchVault = Vault(watchContext)
             watchVault.setup(master, binding())
@@ -291,9 +305,11 @@ class VaultSmokeTest : Instrumentation() {
             check(original.readEntry(brokenEntry.id) == brokenEntry)
             check(original.migrateAudio {} == Vault.AudioMigration(0, 1))
             original.deleteEntry(brokenEntry.id)
-            val mp3Backup = ByteArrayOutputStream().also { original.exportBackup(it, master) }.toByteArray()
+            val mp3Backups = original.backupSnapshot(ZoneOffset.UTC) {}.use { snapshot ->
+                snapshot.months.keys.map { archive(original, it, "$it-mp3.zip") }
+            }
             val mp3Restored = vault("mp3-restored")
-            mp3Restored.restoreBackup(mp3Backup.inputStream(), master, binding())
+            mp3Restored.restoreBackups(mp3Backups, master, binding())
             check(mp3Restored.readEntry(first.id) == migrated)
             mp3Restored.attachmentSource(newAudio).use { source -> Mp3Import(source).use { check(it.isMp3) } }
             mp3Restored.attachmentSource(newAudio).use { source ->

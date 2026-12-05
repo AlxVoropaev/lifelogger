@@ -50,6 +50,8 @@ kotlin { jvmToolchain(17) }
 
 dependencies {
     implementation 'de.sciss:jump3r:1.0.5'
+    implementation 'net.lingala.zip4j:zip4j:2.11.6'
+    implementation 'com.google.android.gms:play-services-auth:22.0.0'
     // CaptureManager loads ContextCompat and ActivityCompat when opening the camera.
     implementation 'androidx.core:core:1.15.0'
     implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
