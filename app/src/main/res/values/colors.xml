@@ -1,0 +1,11 @@
+<resources>
+    <color name="journal_background">#101828</color>
+    <color name="journal_surface">#1C293A</color>
+    <color name="journal_secondary_surface">#24364C</color>
+    <color name="journal_outline">#394D65</color>
+    <color name="journal_primary">#096DA3</color>
+    <color name="journal_accent">#7DCBFA</color>
+    <color name="journal_text">#F3F7FC</color>
+    <color name="journal_muted">#B3C3D7</color>
+    <color name="journal_ripple">#33B8E5FF</color>
+</resources>

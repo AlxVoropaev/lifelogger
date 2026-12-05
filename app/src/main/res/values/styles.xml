@@ -1,10 +1,17 @@
 <resources>
-    <style name="JournalTheme" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#2E5644</item>
-        <item name="android:windowBackground">#F5F1E8</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:navigationBarColor">#F5F1E8</item>
+    <style name="JournalTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">@color/journal_accent</item>
+        <item name="android:colorBackground">@color/journal_background</item>
+        <item name="android:windowBackground">@color/journal_background</item>
+        <item name="android:statusBarColor">@color/journal_background</item>
+        <item name="android:navigationBarColor">@color/journal_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:alertDialogTheme">@style/JournalDialog</item>
+    </style>
+    <style name="JournalDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">@color/journal_accent</item>
+        <item name="android:colorBackgroundFloating">@color/journal_surface</item>
     </style>
 </resources>

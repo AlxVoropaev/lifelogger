@@ -11,6 +11,8 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import android.hardware.biometrics.BiometricPrompt
@@ -89,11 +91,19 @@ class MainActivity : Activity() {
         drainWatchInbox()
     }
 
+    private val backgroundColor by lazy { getColor(R.color.journal_background) }
+    private val surfaceColor by lazy { getColor(R.color.journal_surface) }
+    private val secondarySurfaceColor by lazy { getColor(R.color.journal_secondary_surface) }
+    private val outlineColor by lazy { getColor(R.color.journal_outline) }
+    private val primaryColor by lazy { getColor(R.color.journal_primary) }
+    private val accentColor by lazy { getColor(R.color.journal_accent) }
+    private val textColor by lazy { getColor(R.color.journal_text) }
+    private val mutedColor by lazy { getColor(R.color.journal_muted) }
+    private val rippleColor by lazy { ColorStateList.valueOf(getColor(R.color.journal_ripple)) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        window.navigationBarColor = PAPER
-        window.statusBarColor = PAPER
         window.setDecorFitsSystemWindows(false)
         File(cacheDir, "vault-playback").deleteRecursively()
         cacheDir.listFiles { file -> file.name.startsWith("journal-recording-") }
@@ -153,7 +163,7 @@ class MainActivity : Activity() {
         statusText = null
         page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(PAPER)
+            setBackgroundColor(backgroundColor)
             setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 val keyboard = insets.getInsets(WindowInsets.Type.ime())
@@ -174,17 +184,17 @@ class MainActivity : Activity() {
 
     private fun showGate() {
         layout(Screen.LOCK)
-        add(text("Личный дневник", 43, INK, serif = true), 10)
+        add(heading("Личный дневник", 38), 10)
         if (vault.isInitialized) {
             if (vault.needsPinMigration()) {
-                add(text("Для перехода на вход через Android один раз введите прежний PIN дневника или мастер-пароль.", 16, MUTED), 26)
+                add(text("Для перехода на вход через Android один раз введите прежний PIN дневника или мастер-пароль.", 16, mutedColor), 26)
                 val pin = field("Прежний PIN дневника", pin = true)
                 add(pin, 12)
                 add(button("Перейти на системный вход", true) {
                     rebindDevice(takeSecret(pin), legacyPin = true)
                 }, 12)
             } else {
-                add(text("Откройте дневник отпечатком пальца или кодом блокировки телефона.", 16, MUTED), 26)
+                add(text("Откройте дневник отпечатком пальца или кодом блокировки телефона.", 16, mutedColor), 26)
                 add(button("Открыть дневник", true) {
                     authenticateDevice { cipher -> vault.unlockWithDevice(cipher) }
                 }, 12)
@@ -195,7 +205,7 @@ class MainActivity : Activity() {
             return
         }
 
-        add(text("Создайте мастер-пароль для восстановления дневника. Для обычного входа используйте блокировку Android.", 16, MUTED), 26)
+        add(text("Создайте мастер-пароль для восстановления дневника. Для обычного входа используйте блокировку Android.", 16, mutedColor), 26)
         val master = field("Мастер-пароль · от 12 символов", secret = true)
         val confirmation = field("Повторите мастер-пароль", secret = true)
         add(master, 12)
@@ -321,20 +331,20 @@ class MainActivity : Activity() {
         stopPlayback()
         layout(Screen.FEED)
         val titleRow = row()
-        titleRow.addView(text("Дневник", 45, INK, serif = true), LinearLayout.LayoutParams(0, -2, 1f))
+        titleRow.addView(heading("Дневник", 36), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
         titleRow.addView(button("Настройки") { showSettings() })
         add(titleRow, 20)
         add(button("+ Новая запись", true) { openEditor(JournalEntry(), fromFeed = true) }, 24)
         work({ vault.readEntries() }) { result ->
             if (screen != Screen.FEED) return@work
             if (result.corruptEntryCount > 0) {
-                add(text("Повреждённые записи · ${result.corruptEntryCount}", 15, INK), 16)
+                add(text("Повреждённые записи · ${result.corruptEntryCount}", 15, textColor), 16)
             }
             val entries = result.entries
             if (entries.isEmpty()) {
                 val empty = card()
-                empty.addView(text("Первая страница", 28, INK, serif = true))
-                empty.addView(text("Запишите, что хочется запомнить о сегодняшнем дне.", 16, MUTED))
+                empty.addView(heading("Первая страница", 24))
+                empty.addView(text("Запишите, что хочется запомнить о сегодняшнем дне.", 16, mutedColor))
                 add(empty, 12)
                 return@work
             }
@@ -345,21 +355,20 @@ class MainActivity : Activity() {
                 .groupBy { Instant.ofEpochMilli(it.timestamp).atZone(ZoneId.systemDefault()).toLocalDate() }
             for ((day, values) in groups) {
                 val header = column()
-                header.addView(text(dayName(day), 29, INK, serif = true))
-                header.addView(text(day.format(weekdayFormat).replaceFirstChar { it.uppercase(locale) }, 14, MUTED))
+                header.addView(heading(dayName(day), 24))
+                header.addView(text(day.format(weekdayFormat).replaceFirstChar { it.uppercase(locale) }, 14, mutedColor))
                 add(header, 10)
                 for (entry in values) {
-                    val tile = card()
-                    tile.addView(text(time(entry), 13, GREEN))
+                    val tile = card(clickable = true)
+                    tile.addView(label(time(entry)))
                     val excerpt = text(entry.text.ifBlank { entry.transcript.ifBlank { attachmentSummary(entry) } },
-                        18, INK)
+                        18, textColor)
                     excerpt.maxLines = 5
                     excerpt.ellipsize = android.text.TextUtils.TruncateAt.END
                     tile.addView(excerpt)
                     if (entry.attachments.isNotEmpty() && (entry.text.isNotBlank() || entry.transcript.isNotBlank())) {
-                        tile.addView(text(attachmentSummary(entry), 13, MUTED))
+                        tile.addView(text(attachmentSummary(entry), 13, mutedColor))
                     }
-                    tile.isClickable = true
                     tile.isFocusable = true
                     tile.setOnClickListener { if (!busy) showEntry(entry) }
                     add(tile, 12)
@@ -372,16 +381,16 @@ class MainActivity : Activity() {
     private fun showEntry(entry: JournalEntry) {
         stopPlayback()
         layout(Screen.ENTRY)
-        add(button("‹ Лента") { showFeed() }, 12)
+        add(button("‹ Лента") { showFeed() }, 12, width = LinearLayout.LayoutParams.WRAP_CONTENT)
         val date = Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
-        add(text(dayName(date), 42, INK, serif = true), 4)
-        add(text(time(entry), 14, MUTED), 18)
-        if (entry.text.isNotBlank()) add(text(entry.text, 20, INK, serif = true).apply {
+        add(heading(dayName(date), 34), 4)
+        add(text(time(entry), 14, mutedColor), 18)
+        if (entry.text.isNotBlank()) add(text(entry.text, 20, textColor).apply {
             setTextIsSelectable(true)
         }, 20)
         if (entry.transcript.isNotBlank()) {
-            add(text("Расшифровка", 15, GREEN), 6)
-            add(text(entry.transcript, 16, INK).apply { setTextIsSelectable(true) }, 18)
+            add(label("Расшифровка"), 6)
+            add(text(entry.transcript, 16, textColor).apply { setTextIsSelectable(true) }, 18)
         }
         entry.attachments.forEach { attachment ->
             add(button(attachment.name) { showAttachment(attachment) }, 8)
@@ -407,8 +416,8 @@ class MainActivity : Activity() {
     private fun renderEditor() {
         val entry = draft ?: return
         layout(Screen.EDITOR)
-        add(button("‹ Назад") { confirmDiscard() }, 10)
-        add(text(if (returnToFeed) "Новая запись" else "Редактирование", 37, INK, serif = true), 16)
+        add(button("‹ Назад") { confirmDiscard() }, 10, width = LinearLayout.LayoutParams.WRAP_CONTENT)
+        add(heading(if (returnToFeed) "Новая запись" else "Редактирование", 32), 16)
         bodyInput = field("Что хочется запомнить?", multiline = true).apply { setText(entry.text) }
         add(requireNotNull(bodyInput), 12)
         val tools = row()
@@ -425,7 +434,7 @@ class MainActivity : Activity() {
         }, 8)
         for (attachment in entry.attachments) {
             val item = row()
-            item.addView(text(attachment.name, 15, INK), LinearLayout.LayoutParams(0, -2, 1f))
+            item.addView(text(attachment.name, 15, textColor), LinearLayout.LayoutParams(0, -2, 1f))
             item.addView(button("Убрать") {
                 if (audio.isRecording || importing || busy || transcribing) return@button
                 val current = captureDraft() ?: return@button
@@ -440,7 +449,7 @@ class MainActivity : Activity() {
             setText(entry.transcript)
         }
         add(requireNotNull(transcriptInput), 10)
-        statusText = text("", 14, MUTED)
+        statusText = text("", 14, mutedColor)
         add(requireNotNull(statusText), 8)
         add(button("Сохранить запись", true) {
             if (audio.isRecording || importing) {
@@ -711,12 +720,12 @@ class MainActivity : Activity() {
 
     private fun showSettings() {
         layout(Screen.SETTINGS)
-        add(button("‹ Лента") { showFeed() }, 10)
-        add(text("Настройки", 41, INK, serif = true), 24)
+        add(button("‹ Лента") { showFeed() }, 10, width = LinearLayout.LayoutParams.WRAP_CONTENT)
+        add(heading("Настройки", 34), 24)
         val speech = card()
-        speech.addView(text("Распознавание речи", 26, INK, serif = true))
+        speech.addView(heading("Распознавание речи", 22))
         speech.addView(text(if (polza.connected) "Новые голосовые записи отправляются в Polza.ai для расшифровки GPT-4o Mini Transcribe."
-            else "На устройстве. Для GPT-4o Mini Transcribe отсканируйте QR-код ключа с компьютера.", 15, MUTED))
+            else "На устройстве. Для GPT-4o Mini Transcribe отсканируйте QR-код ключа с компьютера.", 15, mutedColor))
         speech.addView(button(if (polza.connected) "Заменить ключ по QR" else "Подключить по QR") {
             if (busy) return@button
             AlertDialog.Builder(this).setTitle("Подключить Polza.ai?")
@@ -736,22 +745,22 @@ class MainActivity : Activity() {
         })
         add(speech, 12)
         val backups = card()
-        backups.addView(text("Резервная копия", 26, INK, serif = true))
+        backups.addView(heading("Резервная копия", 22))
         val last = preferences.getLong("export_time", 0)
         backups.addView(text(
             if (last == 0L) "Копия ещё не сохранена."
             else "Последняя копия · ${dayName(Instant.ofEpochMilli(last).atZone(ZoneId.systemDefault()).toLocalDate())}",
-            15, MUTED
+            15, mutedColor
         ))
         backups.addView(text(
             "Сохраните файл в Google Drive, если он доступен в списке, или скопируйте его с телефона.",
-            15, MUTED
+            15, mutedColor
         ))
         backups.addView(button("Экспортировать копию", true) { launchPicker(EXPORT, "application/octet-stream") })
         add(backups, 12)
         add(button("Проверить обновления") { updater.checkForUpdates(manual = true) }, 12)
         add(button("Заблокировать") { lock() }, 12)
-        add(text("Версия ${BuildConfig.VERSION_NAME}", 14, MUTED))
+        add(text("Версия ${BuildConfig.VERSION_NAME}", 14, mutedColor))
     }
 
     private fun launchPicker(code: Int, mime: String) {
@@ -906,8 +915,9 @@ class MainActivity : Activity() {
     private fun time(entry: JournalEntry) =
         Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).format(timeFormat)
 
-    private fun card() = column().apply {
-        background = rounded(CARD, 20)
+    private fun card(clickable: Boolean = false) = column().apply {
+        val surface = rounded(surfaceColor, 20)
+        background = if (clickable) RippleDrawable(rippleColor, surface, null) else surface
         setPadding(dp(16), dp(14), dp(16), dp(14))
         showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
         dividerDrawable = GradientDrawable().apply { setSize(1, dp(6)); setColor(Color.TRANSPARENT) }
@@ -917,16 +927,24 @@ class MainActivity : Activity() {
 
     private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
 
-    private fun add(view: View, after: Int = 0) {
-        content.addView(view, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(after) })
+    private fun add(view: View, after: Int = 0, width: Int = LinearLayout.LayoutParams.MATCH_PARENT) {
+        content.addView(view, LinearLayout.LayoutParams(width, -2).apply { bottomMargin = dp(after) })
     }
 
-    private fun text(value: String, size: Int, color: Int, serif: Boolean = false) = TextView(this).apply {
+    private fun text(value: String, size: Int, color: Int) = TextView(this).apply {
         text = value
         textSize = size.toFloat()
         setTextColor(color)
-        if (serif) typeface = Typeface.create("serif", Typeface.NORMAL)
         setLineSpacing(dp(2).toFloat(), 1f)
+    }
+
+    private fun heading(value: String, size: Int) = text(value, size, textColor).apply {
+        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        isAccessibilityHeading = true
+    }
+
+    private fun label(value: String) = text(value, 13, accentColor).apply {
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
     private fun button(label: String, primary: Boolean = false, click: () -> Unit) = Button(this).apply {
@@ -935,12 +953,14 @@ class MainActivity : Activity() {
         textSize = 15f
         minHeight = dp(48)
         minimumHeight = dp(48)
-        setTextColor(if (primary) Color.WHITE else GREEN)
-        background = android.graphics.drawable.RippleDrawable(
-            ColorStateList.valueOf(0x282E5644),
-            rounded(if (primary) GREEN else SOFT, 16),
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setTextColor(if (primary) Color.WHITE else textColor)
+        background = RippleDrawable(
+            rippleColor,
+            rounded(if (primary) primaryColor else secondarySurfaceColor, 24),
             null
         )
+        stateListAnimator = null
         setPadding(dp(12), dp(8), dp(12), dp(8))
         setOnClickListener { if (!busy && devicePrompt == null) click() }
     }
@@ -948,10 +968,13 @@ class MainActivity : Activity() {
     private fun field(hintText: String, pin: Boolean = false, secret: Boolean = false, multiline: Boolean = false) =
         EditText(this).apply {
             hint = hintText
-            setTextColor(INK)
-            setHintTextColor(MUTED)
+            setTextColor(textColor)
+            setHintTextColor(mutedColor)
             textSize = 16f
-            background = rounded(CARD, 16)
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), rounded(surfaceColor, 16, accentColor))
+                addState(intArrayOf(), rounded(surfaceColor, 16, outlineColor))
+            }
             setPadding(dp(14), dp(12), dp(14), dp(12))
             minHeight = dp(48)
             inputType = when {
@@ -972,8 +995,9 @@ class MainActivity : Activity() {
             }
         }
 
-    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+    private fun rounded(color: Int, radius: Int, stroke: Int? = null) = GradientDrawable().apply {
         setColor(color)
+        if (stroke != null) setStroke(dp(1), stroke)
         cornerRadius = dp(radius).toFloat()
     }
 
@@ -1000,11 +1024,5 @@ class MainActivity : Activity() {
         const val IMAGE = 12
         const val AUDIO = 13
         const val MICROPHONE = 14
-        val PAPER = Color.rgb(245, 241, 232)
-        val CARD = Color.rgb(255, 252, 246)
-        val SOFT = Color.rgb(231, 234, 224)
-        val GREEN = Color.rgb(46, 86, 68)
-        val INK = Color.rgb(32, 45, 37)
-        val MUTED = Color.rgb(83, 96, 87)
     }
 }
