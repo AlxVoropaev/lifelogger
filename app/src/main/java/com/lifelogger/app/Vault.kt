@@ -34,6 +34,8 @@ data class JournalEntry(
 
 data class VaultReadResult(val entries: List<JournalEntry>, val corruptEntryCount: Int)
 
+internal data class JournalDraft(val entry: JournalEntry, val fromFeed: Boolean)
+
 class VaultException(message: String, cause: Throwable? = null) : IOException(message, cause)
 class PinRetryException(val secondsRemaining: Long) : IOException("Повторите через $secondsRemaining сек.")
 
@@ -198,17 +200,42 @@ class Vault(context: Context) {
     }
 
     @Synchronized fun saveEntry(entry: JournalEntry) {
+        val folder = dataDirectory()
+        writeEntryData(entry, entryJson(entry), AtomicFile(File(folder, "${entry.id}.entry")), "entry:${entry.id}", folder)
+    }
+
+    @Synchronized internal fun saveDraft(draft: JournalDraft) {
+        val folder = dataDirectory()
+        val json = entryJson(draft.entry).put("fromFeed", draft.fromFeed)
+        writeEntryData(draft.entry, json, AtomicFile(File(folder, DRAFT_FILE)), DRAFT_SCOPE, folder)
+    }
+
+    @Synchronized internal fun readDraft(): JournalDraft? {
+        val target = AtomicFile(File(dataDirectory(), DRAFT_FILE))
+        if (!target.baseFile.exists() && !File(target.baseFile.path + ".bak").exists()) return null
+        val encoded = readAtomic(target, MAX_ENTRY_BYTES + 128)
+        val plain = decryptSmall(encoded, currentKey(), DRAFT_SCOPE)
+        try {
+            val json = JSONObject(String(plain, Charsets.UTF_8))
+            return JournalDraft(parseEntry(json), json.getBoolean("fromFeed"))
+        } finally { plain.fill(0) }
+    }
+
+    @Synchronized internal fun clearDraft() {
+        AtomicFile(File(dataDirectory(), DRAFT_FILE)).delete()
+    }
+
+    private fun writeEntryData(entry: JournalEntry, json: JSONObject, target: AtomicFile, scope: String, folder: File) {
         validId(entry.id)
         require(entry.attachments.size <= MAX_ATTACHMENTS) { "Слишком много вложений" }
-        val folder = dataDirectory()
         entry.attachments.forEach {
             validateAttachment(it)
             require(File(folder, "${it.id}.blob").exists()) { "Вложение отсутствует" }
         }
-        val plain = entryJson(entry).toString().toByteArray(Charsets.UTF_8)
+        val plain = json.toString().toByteArray(Charsets.UTF_8)
         try {
             require(plain.size <= MAX_ENTRY_BYTES) { "Запись слишком большая" }
-            writeAtomic(AtomicFile(File(folder, "${entry.id}.entry")), encryptSmall(plain, currentKey(), "entry:${entry.id}"))
+            writeAtomic(target, encryptSmall(plain, currentKey(), scope))
         } finally { plain.fill(0) }
     }
 
@@ -470,6 +497,8 @@ class Vault(context: Context) {
         private const val MIN_ITERATIONS = 100_000
         private const val MAX_ITERATIONS = 2_000_000
         private const val MAX_ENTRY_BYTES = 2 * 1024 * 1024
+        private const val DRAFT_FILE = "editor.draft"
+        private const val DRAFT_SCOPE = "editor-draft:v1"
         private const val MAX_METADATA_BYTES = 32 * 1024
         private const val MAX_ATTACHMENT_BYTES = 512L * 1024 * 1024
         private const val MAX_BACKUP_BYTES = 1024L * 1024 * 1024 * 1024

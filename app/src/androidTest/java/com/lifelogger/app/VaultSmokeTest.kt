@@ -27,7 +27,7 @@ class VaultSmokeTest : Instrumentation() {
         val result = runCatching { checkRecovery() }
         val report = Bundle().apply {
             putString("stream", result.exceptionOrNull()?.stackTraceToString()
-                ?: "Vault smoke passed: master recovery, attachment recovery, tampering, truncation, record isolation and encrypted watch inbox.\n")
+                ?: "Vault smoke passed: master recovery, attachment recovery, encrypted drafts, tampering, truncation, record isolation and encrypted watch inbox.\n")
         }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, report)
     }
@@ -65,9 +65,25 @@ class VaultSmokeTest : Instrumentation() {
             val second = JournalEntry(text = "Вторая запись")
             original.saveEntry(first)
             original.saveEntry(second)
+            val draft = JournalDraft(
+                first.copy(text = "Текст только в черновике", transcript = "Черновая расшифровка"),
+                fromFeed = false
+            )
+            original.saveDraft(draft)
+            val draftFile = File(base, "original-data").walkTopDown().single { it.name == "editor.draft" }
+            val encryptedDraft = draftFile.readBytes()
+            check(!encryptedDraft.toString(Charsets.ISO_8859_1)
+                .contains(draft.entry.text.toByteArray().toString(Charsets.ISO_8859_1)))
             original.lock()
+            check(runCatching { original.readDraft() }.isFailure)
             check(runCatching { original.unlockWithMaster("wrong passphrase".toCharArray()) }.isFailure)
             original.unlockWithMaster(master)
+            check(original.readDraft() == draft)
+            check(original.entries().toSet() == setOf(first, second))
+            draftFile.writeBytes(encryptedDraft.copyOf().apply { this[lastIndex] = (last().toInt() xor 1).toByte() })
+            check(runCatching { original.readDraft() }.isFailure)
+            check(original.entries().toSet() == setOf(first, second))
+            original.saveDraft(draft)
             val backup = ByteArrayOutputStream().also { original.exportBackup(it, master) }.toByteArray()
             val clearText = first.text.toByteArray().toString(Charsets.ISO_8859_1)
             check(!backup.toString(Charsets.ISO_8859_1).contains(clearText))
@@ -80,6 +96,9 @@ class VaultSmokeTest : Instrumentation() {
             restored.lock()
             restored.unlockWithMaster(master)
             check(restored.entries().toSet() == setOf(first, second))
+            check(restored.readDraft() == null)
+            original.clearDraft()
+            check(original.readDraft() == null)
             check(restored.attachmentToCache(image).readBytes().contentEquals(photo))
             check(restored.attachmentToCache(voice).readBytes().contentEquals(audio))
             check(runCatching { restored.restoreBackup(backup.inputStream(), master, binding()) }.isFailure)

@@ -47,7 +47,7 @@ class JournalAudio(private val context: Context) : AutoCloseable {
     }
 
     /** Requires RECORD_AUDIO permission. Records mono 16 kHz PCM in a WAV container. */
-    fun startRecording(): File {
+    fun startRecording() {
         checkMainThread()
         check(!closed) { "Аудиозапись уже закрыта" }
         check(session == null) { "Запись уже идёт" }
@@ -109,25 +109,22 @@ class JournalAudio(private val context: Context) : AutoCloseable {
                 recorder.release()
             }
         }
-        return file
     }
 
-    /** Callback is delivered on the main thread after the WAV header and payload are flushed. */
-    fun stopRecording(onComplete: (Result<File>) -> Unit) {
+    /** Transfers ownership of the WAV to the caller, including cleanup after encryption. */
+    fun finishRecording(): Future<File> {
         checkMainThread()
-        val recording = session
-        if (recording == null) {
-            onComplete(Result.failure(IllegalStateException("Нет активной записи")))
-            return
-        }
+        val recording = checkNotNull(session) { "Нет активной записи" }
         session = null
+        drafts.remove(recording.file)
         recording.running = false
         runCatching { recording.recorder.stop() }
-        worker.execute {
-            val result = recording.error?.let { Result.failure<File>(it) } ?: Result.success(recording.file)
-            main.post {
-                if (!closed) onComplete(result)
+        return worker.submit<File> {
+            recording.error?.let {
+                recording.file.delete()
+                throw it
             }
+            recording.file
         }
     }
 

@@ -45,12 +45,12 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import javax.crypto.Cipher
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
-    private val worker = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private val lockWhilePicking = Runnable { if (!foreground && picker != null) lock() }
     private lateinit var vault: Vault
@@ -67,6 +67,11 @@ class MainActivity : Activity() {
     private var screen = Screen.LOCK
     private var draft: JournalEntry? = null
     private var returnToFeed = false
+    private var draftImport: Future<Result<ImportedMedia>>? = null
+    private var draftCompletion: Future<Result<Unit>>? = null
+    private var draftSaveError: String? = null
+    private var needsPinMigration = false
+    private var locking = false
     private var bodyInput: EditText? = null
     private var transcriptInput: EditText? = null
     private var recorderButton: Button? = null
@@ -106,10 +111,13 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.setDecorFitsSystemWindows(false)
-        File(cacheDir, "vault-playback").deleteRecursively()
-        cacheDir.listFiles { file -> file.name.startsWith("journal-recording-") }
-            ?.forEach { it.delete() }
+        worker.execute {
+            File(cacheDir, "vault-playback").deleteRecursively()
+            cacheDir.listFiles { file -> file.name.startsWith("journal-recording-") }
+                ?.forEach { it.delete() }
+        }
         vault = Vault(applicationContext)
+        needsPinMigration = vault.needsPinMigration()
         audio = JournalAudio(applicationContext)
         updater = ReleaseUpdater(this, BuildConfig.GITHUB_REPOSITORY)
         WatchInbox.addListener(watchInboxListener)
@@ -130,7 +138,15 @@ class MainActivity : Activity() {
         foreground = false
         // Android may place the credential screen above this locked activity.
         if (devicePrompt != null) return
-        if (picker == null) lock() else handler.postDelayed(lockWhilePicking, 120_000L)
+        if (picker == null) {
+            lock()
+        } else {
+            captureDraft()?.let { entry ->
+                val checkpoint = JournalDraft(entry, returnToFeed)
+                worker.execute { checkpointDraft(checkpoint) }
+            }
+            handler.postDelayed(lockWhilePicking, 120_000L)
+        }
     }
 
     override fun onDestroy() {
@@ -142,7 +158,6 @@ class MainActivity : Activity() {
         audio.close()
         lastRecording?.delete()
         worker.execute { vault.lock() }
-        worker.shutdown()
     }
 
     @Deprecated("Back navigation for platform Views")
@@ -187,7 +202,7 @@ class MainActivity : Activity() {
         layout(Screen.LOCK)
         add(heading("Личный дневник", 38), 10)
         if (vault.isInitialized) {
-            if (vault.needsPinMigration()) {
+            if (needsPinMigration) {
                 add(text("Для перехода на вход через Android один раз введите прежний PIN дневника или мастер-пароль.", 16, mutedColor), 26)
                 val pin = field("Прежний PIN дневника", pin = true)
                 add(pin, 12)
@@ -244,7 +259,7 @@ class MainActivity : Activity() {
         successMessage: String? = null,
         action: (Cipher) -> Unit
     ) {
-        if (!foreground || devicePrompt != null || busy) {
+        if (!foreground || devicePrompt != null || busy || locking) {
             wipe(secret)
             return
         }
@@ -314,9 +329,14 @@ class MainActivity : Activity() {
     }
 
     private fun afterUnlock() {
+        needsPinMigration = false
         watchInboxPending = true
-        showFeed()
-        if (!BuildConfig.DEBUG && foreground) updater.checkForUpdates()
+        work({ vault.readDraft() }, onFailure = { showFeed() }) { saved ->
+            if (saved == null) showFeed() else openEditor(saved.entry, saved.fromFeed)
+            draftSaveError?.let(::message)
+            draftSaveError = null
+            if (!BuildConfig.DEBUG && foreground) updater.checkForUpdates()
+        }
     }
 
     private fun drainWatchInbox() {
@@ -411,6 +431,7 @@ class MainActivity : Activity() {
     private fun openEditor(entry: JournalEntry, fromFeed: Boolean) {
         draft = entry
         returnToFeed = fromFeed
+        draftCompletion = null
         renderEditor()
     }
 
@@ -463,7 +484,7 @@ class MainActivity : Activity() {
                 return@button
             }
             if (transcribing) {
-                AlertDialog.Builder(this).setTitle("Расшифровка ещё идёт")
+                preview = AlertDialog.Builder(this).setTitle("Расшифровка ещё идёт")
                     .setMessage("Можно дождаться результата или сохранить аудио сейчас.")
                     .setNegativeButton("Подождать", null)
                     .setPositiveButton("Сохранить сейчас") { _, _ ->
@@ -478,7 +499,10 @@ class MainActivity : Activity() {
     }
 
     private fun saveDraft(updated: JournalEntry) {
-        work({ vault.saveEntry(updated) }) {
+        draftCompletion = work({
+            vault.saveEntry(updated)
+            vault.clearDraft()
+        }) {
             draft = null
             if (returnToFeed) showFeed() else showEntry(updated)
         }
@@ -494,17 +518,19 @@ class MainActivity : Activity() {
 
     private fun confirmDiscard() {
         if (busy || importing) return
-        AlertDialog.Builder(this).setTitle("Закрыть редактор?")
+        preview = AlertDialog.Builder(this).setTitle("Закрыть редактор?")
             .setMessage("Несохранённые изменения будут потеряны.")
             .setNegativeButton("Продолжить", null)
             .setPositiveButton("Закрыть") { _, _ ->
-                audio.close()
-                audio = JournalAudio(applicationContext)
-                transcribing = false
-                lastRecording?.delete()
-                lastRecording = null
-                draft = null
-                showFeed()
+                draftCompletion = work({ vault.clearDraft() }) {
+                    audio.close()
+                    audio = JournalAudio(applicationContext)
+                    transcribing = false
+                    lastRecording?.delete()
+                    lastRecording = null
+                    draft = null
+                    showFeed()
+                }
             }.show()
     }
 
@@ -522,28 +548,13 @@ class MainActivity : Activity() {
             startRecording()
             return
         }
-        val expected = generation
-        importing = true
         recorderButton?.text = "Сохраняем…"
-        audio.stopRecording { result ->
-            if (generation != expected || screen != Screen.EDITOR) {
-                result.getOrNull()?.delete()
-                return@stopRecording
-            }
-            val file = result.getOrElse {
-                importing = false
-                recorderButton?.text = "● Запись"
-                message(it.message ?: "Не удалось сохранить аудио.")
-                return@stopRecording
-            }
-            importMedia(file, null, "Голосовая запись.wav", "audio/wav", transcribe = true)
-        }
+        importMedia(null, RECORDING_NAME, RECORDING_MIME, recording = audio.finishRecording())
     }
 
     private fun startRecording() {
         runCatching { audio.startRecording() }
             .onSuccess {
-                lastRecording = it
                 recorderButton?.text = "■ Стоп"
                 statusText?.text = "Идёт запись"
             }
@@ -568,25 +579,32 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun importMedia(file: File?, uri: Uri?, name: String, mime: String, transcribe: Boolean = false) {
+    private fun importMedia(uri: Uri?, name: String, mime: String, recording: Future<File>? = null) {
         importing = true
-        work({
-            val source = if (file != null) file.inputStream() else input(requireNotNull(uri))
-            source.use { vault.addAttachment(it, name, mime) }
+        draftImport = work({
+            val file = recording?.get()
+            try {
+                val source = if (file != null) file.inputStream() else input(requireNotNull(uri))
+                ImportedMedia(source.use { vault.addAttachment(it, name, mime) }, file)
+            } catch (error: Exception) {
+                file?.delete()
+                throw error
+            }
         }, onFailure = {
+            draftImport = null
             importing = false
             recorderButton?.text = "● Запись"
-            file?.delete()
-        }) { attachment ->
+        }, onStale = { it.recording?.delete() }) { (attachment, file) ->
+            draftImport = null
             val current = captureDraft() ?: run { file?.delete(); return@work }
             draft = current.copy(attachments = current.attachments + attachment)
             renderEditor()
             importing = false
-            if (transcribe && file != null && (polza.connected || audio.supportsTranscription)) {
+            if (file != null && (polza.connected || audio.supportsTranscription)) {
                 recognize(file, attachment, current.id, retry = false)
             } else {
                 file?.delete()
-                if (transcribe) statusText?.text = "Локальное распознавание недоступно. Можно ввести текст вручную."
+                if (file != null) statusText?.text = "Локальное распознавание недоступно. Можно ввести текст вручную."
             }
         }
     }
@@ -621,12 +639,12 @@ class MainActivity : Activity() {
             statusText?.text = "Не удалось открыть аудио."
         }, onStale = { it.delete() }) { file ->
             importing = false
-            lastRecording = file
             recognize(file, attachment, entryId, retry = true)
         }
     }
 
     private fun recognize(file: File, attachment: Attachment, entryId: String, retry: Boolean) {
+        lastRecording = file
         val online = polza.connected
         val expected = generation
         transcribing = true
@@ -828,7 +846,7 @@ class MainActivity : Activity() {
                     contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { if (it.moveToFirst()) it.getString(0) else null }
                 }.getOrNull()?.take(160)?.ifBlank { fallback } ?: fallback
-                importMedia(null, uri, name, mime)
+                importMedia(uri, name, mime)
             }
         }
     }
@@ -852,6 +870,7 @@ class MainActivity : Activity() {
 
     private fun lock() {
         clearDevicePrompt()
+        if (locking) return
         if (screen == Screen.LOCK && !busy) {
             secretDialog?.dismiss()
             picker = null
@@ -859,6 +878,10 @@ class MainActivity : Activity() {
             showGate()
             return
         }
+        val checkpoint = captureDraft()?.let { JournalDraft(it, returnToFeed) }
+        val pendingImport = draftImport
+        val pendingCompletion = draftCompletion
+        val recording = if (checkpoint != null && audio.isRecording) audio.finishRecording() else null
         generation++
         pendingRetry = null
         picker = null
@@ -872,15 +895,54 @@ class MainActivity : Activity() {
         lastRecording?.delete()
         lastRecording = null
         draft = null
-        worker.execute { vault.lock() }
+        draftImport = null
+        draftCompletion = null
+        locking = true
+        worker.execute {
+            try {
+                if (checkpoint != null && pendingCompletion?.get()?.isSuccess != true) {
+                    val imported = pendingImport?.get()
+                    val media = imported?.getOrNull()
+                    media?.recording?.delete()
+                    val finishedRecording = recording?.let { pending ->
+                        runCatching {
+                            val file = pending.get()
+                            try {
+                                file.inputStream().use { vault.addAttachment(it, RECORDING_NAME, RECORDING_MIME) }
+                            } finally { file.delete() }
+                        }
+                    }
+                    if (imported?.isFailure == true || finishedRecording?.isFailure == true) {
+                        handler.post { draftSaveError = "Не удалось сохранить вложение в черновике." }
+                    }
+                    val entry = checkpoint.entry
+                    val attachments = entry.attachments + listOfNotNull(media?.attachment, finishedRecording?.getOrNull())
+                    checkpointDraft(checkpoint.copy(entry = entry.copy(attachments = attachments)))
+                }
+            } finally {
+                vault.lock()
+                handler.post { locking = false }
+            }
+        }
         showGate()
     }
 
-    private fun <T> work(block: () -> T, onFailure: () -> Unit = {}, onStale: (T) -> Unit = {}, completed: (T) -> Unit) {
-        if (busy) return
+    private fun checkpointDraft(checkpoint: JournalDraft) {
+        runCatching { vault.saveDraft(checkpoint) }.onFailure {
+            handler.post { draftSaveError = "Не удалось сохранить изменения черновика." }
+        }
+    }
+
+    private fun <T> work(
+        block: () -> T,
+        onFailure: () -> Unit = {},
+        onStale: (T) -> Unit = {},
+        completed: (T) -> Unit
+    ): Future<Result<T>>? {
+        if (busy) return null
         busy = true
         val expected = generation
-        worker.execute {
+        return worker.submit<Result<T>> {
             val result = runCatching(block)
             runOnUiThread {
                 if (expected != generation || isDestroyed) {
@@ -894,6 +956,7 @@ class MainActivity : Activity() {
                 }
                 drainWatchInbox()
             }
+            result
         }
     }
 
@@ -963,7 +1026,7 @@ class MainActivity : Activity() {
         )
         stateListAnimator = null
         setPadding(dp(12), dp(8), dp(12), dp(8))
-        setOnClickListener { if (!busy && devicePrompt == null) click() }
+        setOnClickListener { if (!busy && !locking && devicePrompt == null) click() }
     }
 
     private fun field(hintText: String, pin: Boolean = false, secret: Boolean = false, multiline: Boolean = false) =
@@ -1017,7 +1080,13 @@ class MainActivity : Activity() {
 
     private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS }
 
+    private data class ImportedMedia(val attachment: Attachment, val recording: File?)
+
     private companion object {
+        // A recreated activity must wait for the previous one to checkpoint and lock.
+        val worker = Executors.newSingleThreadExecutor()
+        const val RECORDING_NAME = "Голосовая запись.wav"
+        const val RECORDING_MIME = "audio/wav"
         const val RETRY_PERMISSION = 16
         const val POLZA_QR = 15
         const val EXPORT = 10
