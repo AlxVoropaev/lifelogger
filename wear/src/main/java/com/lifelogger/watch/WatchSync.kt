@@ -32,6 +32,17 @@ internal object WatchSync {
     val main = Handler(Looper.getMainLooper())
     var running = false // Accessed on the main thread.
 
+    private val deliveredNames = linkedSetOf<String>()
+
+    @Synchronized
+    fun markDelivered(name: String) {
+        deliveredNames.add(name)
+        if (deliveredNames.size > 32) deliveredNames.remove(deliveredNames.first())
+    }
+
+    @Synchronized
+    fun wasDelivered(name: String): Boolean = name in deliveredNames
+
     fun schedule(context: Context) {
         val app = context.applicationContext
         main.post {
@@ -130,6 +141,7 @@ class WatchSyncJobService : JobService() {
                 if (Thread.currentThread().isInterrupted) break
                 try {
                     send(phone.id, file)
+                    WatchSync.markDelivered(file.name)
                     if (!file.delete()) Log.w(WatchSync.TAG, "Could not remove delivered audio")
                 } catch (error: InterruptedException) {
                     throw error

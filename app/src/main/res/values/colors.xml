@@ -1,11 +1,15 @@
 <resources>
-    <color name="journal_background">#101828</color>
-    <color name="journal_surface">#1C293A</color>
-    <color name="journal_secondary_surface">#24364C</color>
-    <color name="journal_outline">#394D65</color>
-    <color name="journal_primary">#096DA3</color>
-    <color name="journal_accent">#7DCBFA</color>
-    <color name="journal_text">#F3F7FC</color>
-    <color name="journal_muted">#B3C3D7</color>
-    <color name="journal_ripple">#33B8E5FF</color>
+    <color name="journal_background">#FAF8F1</color>
+    <color name="journal_surface">#FFFDF8</color>
+    <color name="journal_secondary_surface">#ECF0E8</color>
+    <color name="journal_outline">#798B7D</color>
+    <color name="journal_divider">#CBD5C9</color>
+    <color name="journal_primary">#23574A</color>
+    <color name="journal_on_primary">#FFFFFF</color>
+    <color name="journal_accent">#23574A</color>
+    <color name="journal_text">#202A23</color>
+    <color name="journal_muted">#495B50</color>
+    <color name="journal_ripple">#2423574A</color>
+    <color name="journal_danger">#8E302A</color>
+    <color name="journal_danger_surface">#F9EAE5</color>
 </resources>

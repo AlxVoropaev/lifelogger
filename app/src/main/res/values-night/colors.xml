@@ -1,0 +1,15 @@
+<resources>
+    <color name="journal_background">#171F1B</color>
+    <color name="journal_surface">#202B24</color>
+    <color name="journal_secondary_surface">#293B30</color>
+    <color name="journal_outline">#81968A</color>
+    <color name="journal_divider">#415348</color>
+    <color name="journal_primary">#A6DAC2</color>
+    <color name="journal_on_primary">#142B22</color>
+    <color name="journal_accent">#A6DAC2</color>
+    <color name="journal_text">#EDF3E9</color>
+    <color name="journal_muted">#B8C9BC</color>
+    <color name="journal_ripple">#32A6DAC2</color>
+    <color name="journal_danger">#FFB4A9</color>
+    <color name="journal_danger_surface">#452927</color>
+</resources>

@@ -99,7 +99,8 @@ class RecordingService : Service() {
     private fun finishRecording(interruption: String? = null) {
         val audio = recorder ?: return
         val file = temporary ?: return
-        state = state.copy(phase = Phase.SAVING, message = "Сохраняю…")
+        val duration = (SystemClock.elapsedRealtime() - state.startedAt) / 1000
+        state = state.copy(phase = Phase.SAVING, message = "Сохраняем аудио…", durationSeconds = duration)
         var failure: Exception? = null
         try {
             audio.stop()
@@ -123,14 +124,21 @@ class RecordingService : Service() {
                 check(file.renameTo(ready)) { "Не удалось завершить запись" }
                 WatchRecording.save(this, ready)
             }
+            val recoverable = ready.exists()
+            val queuedName = result.getOrNull()?.name
+                ?: if (recoverable) ready.nameWithoutExtension + ".m4a" else null
+            val message = when {
+                result.isSuccess -> interruption ?: "Сохранено на часах"
+                recoverable -> "Передача будет повторена"
+                else -> "Не удалось сохранить запись"
+            }
             WatchSync.schedule(this)
             main.post {
-                val message = when {
-                    result.isSuccess -> interruption ?: "Сохранено на часах"
-                    ready.exists() -> "Передача будет повторена"
-                    else -> "Не удалось сохранить запись"
-                }
-                state = State(message = message)
+                state = State(
+                    message = message,
+                    durationSeconds = if (queuedName != null) duration else 0,
+                    queuedName = queuedName
+                )
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -151,7 +159,13 @@ class RecordingService : Service() {
     }
 
     enum class Phase { IDLE, STARTING, RECORDING, SAVING }
-    data class State(val phase: Phase = Phase.IDLE, val startedAt: Long = 0, val message: String = "")
+    data class State(
+        val phase: Phase = Phase.IDLE,
+        val startedAt: Long = 0,
+        val message: String = "",
+        val durationSeconds: Long = 0,
+        val queuedName: String? = null
+    )
 
     companion object {
         const val ACTION_START = "com.lifelogger.watch.START"

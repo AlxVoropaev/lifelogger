@@ -4,9 +4,13 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -14,7 +18,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.lifelogger.update.ReleaseUpdater
@@ -25,7 +29,9 @@ class WatchActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var timer: TextView
     private lateinit var status: TextView
-    private lateinit var button: Button
+    private lateinit var button: ImageButton
+    private var renderedPhase: RecordingService.Phase? = null
+    private var launchError: String? = null
     private var resumed = false
     private val updater by lazy {
         ReleaseUpdater(this, watch = true) { resumed && RecordingService.state.phase == RecordingService.Phase.IDLE }
@@ -43,23 +49,17 @@ class WatchActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(26), dp(12), dp(26), dp(12))
-            setBackgroundColor(Color.rgb(8, 12, 16))
+            setBackgroundColor(Color.rgb(16, 26, 21))
         }
         timer = TextView(this).apply {
             textSize = 30f
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            isAccessibilityHeading = true
+            includeFontPadding = false
         }
-        button = Button(this).apply {
-            isAllCaps = false
-            textSize = 19f
-            setTextColor(Color.rgb(8, 12, 16))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(32).toFloat()
-                setColor(Color.rgb(140, 224, 188))
-            }
+        button = ImageButton(this).apply {
             setOnClickListener { toggleRecording() }
         }
         status = TextView(this).apply {
@@ -67,13 +67,14 @@ class WatchActivity : Activity() {
             gravity = Gravity.CENTER
             setTextColor(Color.LTGRAY)
             setPadding(0, dp(8), 0, 0)
-            minLines = 2
             maxLines = 3
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        container.addView(timer, LinearLayout.LayoutParams(-1, dp(48)))
-        container.addView(button, LinearLayout.LayoutParams(-1, dp(58)))
+        container.addView(timer, LinearLayout.LayoutParams(-1, -2))
         container.addView(status, LinearLayout.LayoutParams(-1, -2))
+        container.addView(button, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
+            topMargin = dp(8)
+        })
         render()
         setContentView(container)
         if (RecordingService.state.phase == RecordingService.Phase.IDLE) {
@@ -106,17 +107,23 @@ class WatchActivity : Activity() {
     }
 
     private fun beginRecording() {
+        launchError = null
         try {
             startForegroundService(Intent(this, RecordingService::class.java).setAction(RecordingService.ACTION_START))
         } catch (error: Exception) {
-            status.text = "Не удалось открыть микрофон. Попробуйте ещё раз."
+            launchError = "Не удалось открыть микрофон. Попробуйте ещё раз."
+            render()
         }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == MICROPHONE_REQUEST && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            toggleRecording()
+        if (requestCode == MICROPHONE_REQUEST) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) toggleRecording()
+            else {
+                launchError = "Разрешите доступ к микрофону"
+                render()
+            }
         } else if (requestCode == NOTIFICATION_REQUEST) {
             beginRecording()
         }
@@ -124,11 +131,52 @@ class WatchActivity : Activity() {
 
     private fun render() {
         val recording = RecordingService.state
-        val seconds = if (recording.startedAt == 0L) 0 else (SystemClock.elapsedRealtime() - recording.startedAt) / 1000
-        timer.text = String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
-        button.text = if (recording.phase == RecordingService.Phase.RECORDING) "Стоп" else "Записать"
-        button.isEnabled = recording.phase == RecordingService.Phase.IDLE || recording.phase == RecordingService.Phase.RECORDING
-        if (status.text.toString() != recording.message) status.text = recording.message
+        val phase = recording.phase
+        val live = phase == RecordingService.Phase.RECORDING
+        val seconds = when {
+            live -> (SystemClock.elapsedRealtime() - recording.startedAt) / 1000
+            else -> recording.durationSeconds
+        }
+        val title = if (phase == RecordingService.Phase.IDLE && seconds == 0L && recording.queuedName == null) {
+            "Life log"
+        } else String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
+        if (timer.text.toString() != title) timer.text = title
+        timer.importantForAccessibility = if (live) View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            else View.IMPORTANT_FOR_ACCESSIBILITY_YES
+
+        val confirmed = recording.queuedName?.let(WatchSync::wasDelivered) == true
+        val message = when {
+            launchError != null -> requireNotNull(launchError)
+            live -> "Идёт запись"
+            confirmed -> "Передано на телефон"
+            recording.queuedName != null && recording.message == "Сохранено на часах" -> "На часах · ждёт телефон"
+            else -> recording.message
+        }
+        if (status.text.toString() != message) status.text = message
+        status.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
+
+        if (renderedPhase != phase) {
+            renderedPhase = phase
+            button.isEnabled = phase == RecordingService.Phase.IDLE || live
+            button.visibility = if (button.isEnabled) View.VISIBLE else View.INVISIBLE
+            button.contentDescription = if (live) "Остановить запись" else "Начать запись"
+            button.background = recordingButtonBackground(live)
+        }
+    }
+
+    private fun recordingButtonBackground(stop: Boolean): RippleDrawable {
+        val base = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.rgb(36, 48, 42))
+        }
+        val mark = GradientDrawable().apply {
+            shape = if (stop) GradientDrawable.RECTANGLE else GradientDrawable.OVAL
+            if (stop) cornerRadius = dp(3).toFloat()
+            setColor(Color.rgb(255, 107, 104))
+        }
+        val inset = dp(if (stop) 21 else 18)
+        return RippleDrawable(ColorStateList.valueOf(0x33FFFFFF),
+            LayerDrawable(arrayOf(base, InsetDrawable(mark, inset))), null)
     }
 
     override fun onResume() {

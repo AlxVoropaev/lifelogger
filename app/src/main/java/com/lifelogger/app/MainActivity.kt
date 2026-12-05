@@ -22,9 +22,11 @@ import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -32,8 +34,10 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -58,6 +62,9 @@ class MainActivity : Activity() {
     private lateinit var updater: ReleaseUpdater
     private lateinit var page: LinearLayout
     private lateinit var content: LinearLayout
+    private lateinit var scroll: ScrollView
+    private var feedScroll = 0
+    private var backupFromFeed = false
     private val preferences by lazy { getSharedPreferences("journal-ui", MODE_PRIVATE) }
     private val polza by lazy { PolzaSettings(applicationContext) }
     private val locale = Locale.forLanguageTag("ru-RU")
@@ -75,7 +82,23 @@ class MainActivity : Activity() {
     private var locking = false
     private var bodyInput: EditText? = null
     private var transcriptInput: EditText? = null
-    private var recorderButton: Button? = null
+    private var recorderButton: ImageButton? = null
+    private var recordTimer: TextView? = null
+    private val recordingTick = object : Runnable {
+        private var startedAt = 0L
+
+        fun start() {
+            startedAt = SystemClock.elapsedRealtime()
+            run()
+        }
+
+        override fun run() {
+            if (!audio.isRecording || screen != Screen.EDITOR) return
+            val seconds = (SystemClock.elapsedRealtime() - startedAt) / 1000
+            recordTimer?.text = String.format(locale, "%02d:%02d", seconds / 60, seconds % 60)
+            handler.postDelayed(this, 250)
+        }
+    }
     private var statusText: TextView? = null
     private var importing = false
     private var busy = false
@@ -84,6 +107,9 @@ class MainActivity : Activity() {
     private var foreground = false
     private var playback: MediaPlayer? = null
     private var playbackFile: File? = null
+    private var playbackButton: ImageButton? = null
+    private var playbackStatus: TextView? = null
+    private var playbackReady = false
     private var preview: AlertDialog? = null
     private var secretDialog: AlertDialog? = null
     private var devicePrompt: CancellationSignal? = null
@@ -101,6 +127,10 @@ class MainActivity : Activity() {
     private val backgroundColor by lazy { getColor(R.color.journal_background) }
     private val surfaceColor by lazy { getColor(R.color.journal_surface) }
     private val secondarySurfaceColor by lazy { getColor(R.color.journal_secondary_surface) }
+    private val dividerColor by lazy { getColor(R.color.journal_divider) }
+    private val onPrimaryColor by lazy { getColor(R.color.journal_on_primary) }
+    private val dangerColor by lazy { getColor(R.color.journal_danger) }
+    private val dangerSurface by lazy { getColor(R.color.journal_danger_surface) }
     private val outlineColor by lazy { getColor(R.color.journal_outline) }
     private val primaryColor by lazy { getColor(R.color.journal_primary) }
     private val accentColor by lazy { getColor(R.color.journal_accent) }
@@ -155,6 +185,7 @@ class MainActivity : Activity() {
         clearDevicePrompt()
         WatchInbox.removeListener(watchInboxListener)
         handler.removeCallbacks(lockWhilePicking)
+        handler.removeCallbacks(recordingTick)
         stopPlayback()
         audio.close()
         lastRecording?.delete()
@@ -167,20 +198,27 @@ class MainActivity : Activity() {
         when (screen) {
             Screen.EDITOR -> confirmDiscard()
             Screen.SETTINGS, Screen.ENTRY -> showFeed()
+            Screen.SPEECH -> showSettings()
+            Screen.BACKUP -> closeBackup()
+            Screen.RESTORE -> showGate()
             Screen.FEED -> lock()
             Screen.LOCK -> super.onBackPressed()
         }
     }
 
     private fun layout(newScreen: Screen) {
+        if (::scroll.isInitialized && screen == Screen.FEED && newScreen != Screen.LOCK) feedScroll = scroll.scrollY
         screen = newScreen
         bodyInput = null
         transcriptInput = null
         recorderButton = null
+        recordTimer = null
+        handler.removeCallbacks(recordingTick)
         statusText = null
         page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(backgroundColor)
+            isFocusableInTouchMode = true
             setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 val keyboard = insets.getInsets(WindowInsets.Type.ime())
@@ -188,51 +226,69 @@ class MainActivity : Activity() {
                 insets
             }
         }
-        val scroll = ScrollView(this).apply {
+        scroll = ScrollView(this).apply {
             isFillViewport = true
             clipToPadding = false
         }
-        content = column().apply { setPadding(dp(24), dp(28), dp(24), dp(28)) }
+        content = column().apply { setPadding(dp(20), dp(8), dp(20), dp(20)) }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
         page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(page)
+        page.requestFocus()
         page.requestApplyInsets()
     }
 
     private fun showGate() {
+        feedScroll = 0
         layout(Screen.LOCK)
-        add(heading("Личный дневник", 38), 10)
         if (vault.isInitialized) {
+            add(View(this), height = dp(32))
+            add(ImageView(this).apply {
+                setImageResource(R.drawable.ic_journal_lock)
+                imageTintList = ColorStateList.valueOf(accentColor)
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                background = rounded(secondarySurfaceColor, 18)
+                minimumHeight = dp(56)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, 16, width = dp(56))
+            add(label("LIFELOGGER"), 6)
+            add(display("Личный дневник", 32), 12)
+            val actions = column()
             if (needsPinMigration) {
                 add(text("Для перехода на вход через Android один раз введите прежний PIN дневника или мастер-пароль.", 16, mutedColor), 26)
                 val pin = field("Прежний PIN дневника", pin = true)
-                add(pin, 12)
-                add(button("Перейти на системный вход", true) {
+                addPasswordField(content, "Прежний PIN дневника", pin)
+                actions.addView(button("Перейти на системный вход", true) {
                     rebindDevice(takeSecret(pin), legacyPin = true)
-                }, 12)
+                })
             } else {
                 add(text("Откройте дневник отпечатком пальца или кодом блокировки телефона.", 16, mutedColor), 26)
-                add(button("Открыть дневник", true) {
+                actions.addView(button("Открыть дневник", true) {
                     authenticateDevice { cipher -> vault.unlockWithDevice(cipher) }
-                }, 12)
+                })
             }
-            add(button("Восстановить вход мастер-паролем") {
+            actions.addView(button("Восстановить вход мастер-паролем") {
                 askForMaster("Восстановление входа") { password -> rebindDevice(password) }
-            })
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            addFooter(actions)
             return
         }
 
-        add(text("Создайте мастер-пароль для восстановления дневника. Для обычного входа используйте блокировку Android.", 16, mutedColor), 26)
-        val master = field("Мастер-пароль · от 12 символов", secret = true)
-        val confirmation = field("Повторите мастер-пароль", secret = true)
-        add(master, 12)
-        add(confirmation, 18)
+        add(label("ПЕРВЫЙ ЗАПУСК"), 6)
+        add(display("Создать дневник", 32), 12)
+        add(text("Мастер-пароль нужен для восстановления входа и открытия резервных копий. Для обычного входа используйте блокировку Android.", 16, mutedColor), 16)
+        val master = field("", secret = true)
+        val confirmation = field("", secret = true)
+        addPasswordField(content, "Мастер-пароль", master)
+        add(text("От 12 символов", 14, mutedColor), 12)
+        addPasswordField(content, "Повторите пароль", confirmation)
         val validationError = text("", 14, textColor).apply {
             visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         add(validationError, 12)
-        add(button("Создать дневник", true) {
+        val actions = column()
+        actions.addView(button("Создать дневник", true) {
             if (master.length() !in 12..1024) {
                 validationError.text = "Введите мастер-пароль длиной от 12 до 1024 символов."
                 validationError.visibility = View.VISIBLE
@@ -252,8 +308,10 @@ class MainActivity : Activity() {
             val password = takeSecret(master)
             confirmation.text.clear()
             authenticateDevice(binding = true, secret = password) { cipher -> vault.setup(password, cipher) }
-        }, 12)
-        add(button("Восстановить из копии") { launchPicker(RESTORE, "application/octet-stream") })
+        })
+        actions.addView(button("Восстановить из копии") { showRestore() },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        addFooter(actions)
     }
 
     private fun rebindDevice(secret: CharArray, legacyPin: Boolean = false) {
@@ -272,6 +330,7 @@ class MainActivity : Activity() {
         binding: Boolean = false,
         secret: CharArray? = null,
         successMessage: String? = null,
+        onFailure: (() -> Unit)? = null,
         action: (Cipher) -> Unit
     ) {
         if (!foreground || devicePrompt != null || busy || locking) {
@@ -310,7 +369,7 @@ class MainActivity : Activity() {
                                 resumeDeviceAuth = null
                                 work({
                                     try { action(authenticatedCipher) } finally { wipe(secret) }
-                                }) {
+                                }, onFailure = { onFailure?.invoke() }, showErrorToast = onFailure == null) {
                                     afterUnlock()
                                     successMessage?.let(::message)
                                 }
@@ -374,77 +433,104 @@ class MainActivity : Activity() {
     private fun showFeed() {
         stopPlayback()
         layout(Screen.FEED)
-        val titleRow = row()
-        titleRow.addView(heading("Дневник", 36), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        titleRow.addView(button("Настройки") { showSettings() })
-        add(titleRow, 20)
-        add(button("+ Новая запись", true) { openEditor(JournalEntry(), fromFeed = true) }, 24)
+        val feed = scroll
+        addBar("Lifelogger", action = iconButton(R.drawable.ic_journal_settings, "Настройки") { showSettings() })
+        addFooter(button("+  Новая запись", true) { openEditor(JournalEntry(), fromFeed = true) })
         work({ vault.readEntries() }) { result ->
-            if (screen != Screen.FEED) return@work
-            if (result.corruptEntryCount > 0) {
-                add(text("Повреждённые записи · ${result.corruptEntryCount}", 15, textColor), 16)
+            if (screen != Screen.FEED || scroll !== feed) return@work
+            val missing = result.corruptEntryCount
+            if (missing > 0) {
+                add(info("Не удалось открыть: $missing", "Другие записи доступны. Полная копия не создаётся, пока есть повреждённые записи.", error = true), 16)
             }
             val entries = result.entries
-            if (entries.isEmpty()) {
-                add(text("Записей пока нет", 16, mutedColor))
-                return@work
-            }
-            if (System.currentTimeMillis() - preferences.getLong("export_time", 0) > 7 * 86_400_000L) {
-                add(button("Сделать резервную копию") { launchPicker(EXPORT, "application/octet-stream") }, 20)
+            if (entries.isEmpty() && missing == 0) {
+                add(heading("Здесь будут ваши дни", 20), 8)
+                add(text("Начните с пары строк, фотографии или голосовой заметки.", 16, mutedColor))
             }
             val groups = entries.sortedByDescending { it.timestamp }
                 .groupBy { Instant.ofEpochMilli(it.timestamp).atZone(ZoneId.systemDefault()).toLocalDate() }
             for ((day, values) in groups) {
-                add(heading(dayName(day), 24), 10)
+                add(heading(dayName(day), 19), 8)
                 for (entry in values) {
-                    val tile = card(clickable = true)
-                    tile.addView(label(time(entry)))
-                    val excerpt = text(entry.text.ifBlank { entry.transcript.ifBlank { attachmentSummary(entry) } },
-                        18, textColor)
-                    excerpt.maxLines = 5
-                    excerpt.ellipsize = android.text.TextUtils.TruncateAt.END
-                    tile.addView(excerpt)
-                    if (entry.attachments.isNotEmpty() && (entry.text.isNotBlank() || entry.transcript.isNotBlank())) {
-                        tile.addView(text(attachmentSummary(entry), 13, mutedColor))
+                    add(divider(), height = dp(1))
+                    val tile = row().apply {
+                        gravity = Gravity.TOP
+                        minimumHeight = dp(52)
+                        setPadding(0, dp(10), 0, dp(10))
+                        background = RippleDrawable(rippleColor, null, rounded(Color.WHITE, 8))
+                        isFocusable = true
+                        setOnClickListener { if (!busy) showEntry(entry) }
                     }
-                    tile.isFocusable = true
-                    tile.setOnClickListener { if (!busy) showEntry(entry) }
-                    add(tile, 12)
+                    tile.addView(label(time(entry)), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(12) })
+                    val summary = column()
+                    val excerpt = text(entry.text.ifBlank { entry.transcript.ifBlank { attachmentSummary(entry) } },
+                        16, textColor)
+                    excerpt.maxLines = 4
+                    excerpt.ellipsize = android.text.TextUtils.TruncateAt.END
+                    summary.addView(excerpt)
+                    if (entry.attachments.isNotEmpty() && (entry.text.isNotBlank() || entry.transcript.isNotBlank())) {
+                        summary.addView(text(attachmentSummary(entry), 13, mutedColor))
+                    }
+                    tile.addView(summary, LinearLayout.LayoutParams(0, -2, 1f))
+                    add(tile)
                 }
-                add(View(this).apply { minimumHeight = dp(12) })
+                add(View(this), height = dp(16))
             }
+            if (entries.isNotEmpty() && backupReminderDue()) {
+                add(button("Сделать свежую копию") { showBackup(fromFeed = true) })
+            }
+            val previousScroll = feedScroll
+            feed.post { if (scroll === feed) feed.scrollTo(0, previousScroll) }
         }
     }
 
     private fun showEntry(entry: JournalEntry) {
         stopPlayback()
         layout(Screen.ENTRY)
-        add(button("‹ Лента") { showFeed() }, 12, width = LinearLayout.LayoutParams.WRAP_CONTENT)
+        val more = iconButton(R.drawable.ic_journal_more, "Действия с записью") { }
+        more.setOnClickListener {
+            if (busy) return@setOnClickListener
+            PopupMenu(this, more).apply {
+                val delete = menu.add("Удалить запись")
+                setOnMenuItemClickListener {
+                    if (it !== delete) return@setOnMenuItemClickListener false
+                    preview = AlertDialog.Builder(this@MainActivity).setTitle("Удалить запись?")
+                        .setMessage("Запись останется в ранее сохранённых резервных копиях.")
+                        .setNegativeButton("Отмена", null)
+                        .setPositiveButton("Удалить") { _, _ ->
+                            work({ vault.deleteEntry(entry.id) }) { showFeed() }
+                        }.show().also { dialog -> dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+                    true
+                }
+                show()
+            }
+        }
+        addBar("Запись", ::showFeed, more)
         val date = Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
-        add(heading(date.format(fullDateFormat), 34), 4)
-        add(text(time(entry), 14, mutedColor), 18)
-        if (entry.text.isNotBlank()) add(text(entry.text, 20, textColor).apply {
-            setTextIsSelectable(true)
-        }, 20)
+        val dateLabel = if (date.year == LocalDate.now().year) date.format(dayFormat) else date.format(fullDateFormat)
+        add(label(date.format(DateTimeFormatter.ofPattern("EEEE", locale)).replaceFirstChar { it.uppercase(locale) } + " · ${time(entry)}"), 4)
+        add(display(dateLabel, 24), 12)
+        if (entry.text.isNotBlank()) add(text(entry.text, 17, textColor).apply { setTextIsSelectable(true) }, 16)
+        entry.attachments.filter { it.mimeType.startsWith("image/") }.forEachIndexed { index, attachment ->
+            if (index < 3) addPhotoPreview(attachment)
+            else add(button(attachment.name) { showAttachment(attachment) }, 8)
+        }
+        val recordings = entry.attachments.filterNot { it.mimeType.startsWith("image/") }
+        if (recordings.isNotEmpty()) add(heading("Аудио", 19), 8)
+        recordings.forEach { attachment ->
+            addAudio(attachment)
+            addRetryButton(attachment, entry)
+        }
         if (entry.transcript.isNotBlank()) {
-            add(label("Расшифровка"), 6)
+            add(heading("Расшифровка", 19), 6)
             add(text(entry.transcript, 16, textColor).apply { setTextIsSelectable(true) }, 18)
         }
         addTranscriptionAvailability(entry)
-        entry.attachments.forEach { attachment ->
-            add(button(attachment.name) { showAttachment(attachment) }, 8)
-            addRetryButton(attachment, entry)
-        }
-        add(button("Редактировать", true) { openEditor(entry, fromFeed = false) }, 8)
-        add(button("Удалить запись") {
-            AlertDialog.Builder(this).setTitle("Удалить запись?")
-                .setMessage("Запись останется в ранее сохранённых резервных копиях.")
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Удалить") { _, _ ->
-                    work({ vault.deleteEntry(entry.id) }) { showFeed() }
-                }.show()
-        })
+        addFooter(button("Редактировать", true) { openEditor(entry, fromFeed = false) })
     }
+
+    private fun backupReminderDue() =
+        System.currentTimeMillis() - preferences.getLong("export_time", 0) > 7 * 86_400_000L
 
     private fun openEditor(entry: JournalEntry, fromFeed: Boolean, original: JournalEntry? = entry) {
         draft = entry
@@ -456,58 +542,79 @@ class MainActivity : Activity() {
 
     private fun renderEditor() {
         val entry = draft ?: return
+        stopPlayback()
         layout(Screen.EDITOR)
-        add(button("‹ Назад") { confirmDiscard() }, 10, width = LinearLayout.LayoutParams.WRAP_CONTENT)
-        add(heading(if (returnToFeed) "Новая запись" else "Редактирование", 32), 16)
-        bodyInput = field("Что хочется запомнить?", multiline = true).apply { setText(entry.text) }
-        add(requireNotNull(bodyInput), 12)
+        addBar("Дневник", ::confirmDiscard)
+        val date = Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).toLocalDate()
+        add(label(date.format(DateTimeFormatter.ofPattern("d MMMM · EEEE", locale))), 4)
+        add(display(if (returnToFeed) "Новая запись" else "Редактирование", 24), 12)
+        add(heading("Вложения", 18), 8)
         val tools = row()
-        tools.addView(button("+ Фото") {
+        addTool(tools, iconButton(R.drawable.ic_journal_photo, "Добавить фото", outlined = true) {
             captureDraft()
             launchPicker(IMAGE, "image/*")
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        recorderButton = button(if (audio.isRecording) "■ Стоп" else "● Запись") { toggleRecording() }
-        tools.addView(recorderButton, LinearLayout.LayoutParams(0, -2, 1f))
-        add(tools, 8)
-        add(button("+ Аудиофайл") {
+        })
+        recorderButton = iconButton(R.drawable.ic_journal_mic, "Записать аудио", outlined = true) { toggleRecording() }
+        addTool(tools, requireNotNull(recorderButton))
+        addTool(tools, iconButton(R.drawable.ic_journal_clip, "Добавить аудиофайл", outlined = true) {
             captureDraft()
             launchPicker(AUDIO, "audio/*")
-        }, 8)
+        })
+        add(tools, 8)
+        recordTimer = heading("", 28).apply { visibility = View.GONE }
+        add(requireNotNull(recordTimer))
+        statusText = text("", 14, mutedColor).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        add(requireNotNull(statusText), 8)
         for (attachment in entry.attachments) {
             val item = row()
-            item.addView(text(attachment.name, 15, textColor), LinearLayout.LayoutParams(0, -2, 1f))
+            val media = if (attachment.mimeType.startsWith("image/")) {
+                button(attachment.name) { showAttachment(attachment) }
+            } else audioCard(attachment)
+            item.addView(media, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
             item.addView(button("Убрать") {
                 if (audio.isRecording || importing || busy || transcribing) return@button
                 val current = captureDraft() ?: return@button
                 draft = current.copy(attachments = current.attachments.filterNot { it.id == attachment.id })
                 renderEditor()
-            })
+            }.apply { contentDescription = "Убрать ${attachment.name}" })
             add(item, 6)
             addRetryButton(attachment, entry)
         }
-        transcriptInput = field("Расшифровка аудио", multiline = true).apply {
+        bodyInput = field("Что хочется запомнить?", multiline = true).apply {
+            minLines = 7
+            minHeight = dp(184)
+            setText(entry.text)
+        }
+        addLabeledField("Текст записи", requireNotNull(bodyInput), 12)
+        transcriptInput = field("Можно добавить вручную", multiline = true).apply {
             minLines = 2
+            visibility = if (entry.transcript.isNotBlank()) View.VISIBLE else View.GONE
             setText(entry.transcript)
         }
-        add(requireNotNull(transcriptInput), 10)
+        val transcript = requireNotNull(transcriptInput)
+        add(button("Расшифровка") {
+            transcript.visibility = if (transcript.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }, 8)
+        addLabeledField("Текст расшифровки", transcript, 10, showLabel = false)
         addTranscriptionAvailability(entry)
-        statusText = text("", 14, mutedColor)
-        add(requireNotNull(statusText), 8)
-        add(button("Сохранить запись", true) {
+        addFooter(button("Сохранить", true) {
             if (audio.isRecording || importing) {
-                message("Дождитесь сохранения аудио.")
+                updateEditorStatus("Остановите запись и дождитесь сохранения аудио.")
                 return@button
             }
             val updated = captureDraft() ?: return@button
             if (updated.text.isBlank() && updated.transcript.isBlank() && updated.attachments.isEmpty()) {
-                message("Добавьте текст, фото или аудио.")
+                bodyInput?.error = "Добавьте текст, фото или аудио."
                 return@button
             }
             if (transcribing) {
                 preview = AlertDialog.Builder(this).setTitle("Расшифровка ещё идёт")
-                    .setMessage("Можно дождаться результата или сохранить аудио сейчас.")
+                    .setMessage("Аудио уже в черновике. Можно сохранить запись без расшифровки.")
                     .setNegativeButton("Подождать", null)
-                    .setPositiveButton("Сохранить сейчас") { _, _ ->
+                    .setPositiveButton("Сохранить без расшифровки") { _, _ ->
                         audio.cancelTranscription()
                         transcribing = false
                         saveDraft(updated)
@@ -516,6 +623,13 @@ class MainActivity : Activity() {
             }
             saveDraft(updated)
         })
+    }
+
+    private fun updateEditorStatus(value: String) {
+        statusText?.apply {
+            text = value
+            visibility = View.VISIBLE
+        }
     }
 
     private fun saveDraft(updated: JournalEntry) {
@@ -581,17 +695,24 @@ class MainActivity : Activity() {
             startRecording()
             return
         }
-        recorderButton?.text = "Сохраняем…"
+        handler.removeCallbacks(recordingTick)
+        recorderButton?.isEnabled = false
+        updateEditorStatus("Сохраняем аудио…")
         importMedia(null, RECORDING_NAME, RECORDING_MIME, recording = audio.finishRecording())
     }
 
     private fun startRecording() {
         runCatching { audio.startRecording() }
             .onSuccess {
-                recorderButton?.text = "■ Стоп"
-                statusText?.text = "Идёт запись"
+                stopPlayback()
+                recorderButton?.setImageResource(R.drawable.ic_journal_stop)
+                recorderButton?.imageTintList = ColorStateList.valueOf(dangerColor)
+                recorderButton?.contentDescription = "Остановить запись"
+                recordTimer?.visibility = View.VISIBLE
+                updateEditorStatus(if (polza.connected) "Идёт запись · распознавание через Polza.ai" else "Идёт запись")
+                recordingTick.start()
             }
-            .onFailure { message(it.message ?: "Микрофон недоступен.") }
+            .onFailure { updateEditorStatus(it.message ?: "Микрофон недоступен.") }
     }
 
     @Deprecated("Platform permission callback")
@@ -607,8 +728,9 @@ class MainActivity : Activity() {
             }
             return
         }
-        if (code == MICROPHONE && screen == Screen.EDITOR && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            startRecording()
+        if (code == MICROPHONE && screen == Screen.EDITOR) {
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startRecording()
+            else updateEditorStatus("Разрешите доступ к микрофону в настройках Android или добавьте аудиофайл.")
         }
     }
 
@@ -626,7 +748,14 @@ class MainActivity : Activity() {
         }, onFailure = {
             draftImport = null
             importing = false
-            recorderButton?.text = "● Запись"
+            recorderButton?.apply {
+                isEnabled = true
+                setImageResource(R.drawable.ic_journal_mic)
+                imageTintList = ColorStateList.valueOf(textColor)
+                contentDescription = "Записать аудио"
+            }
+            recordTimer?.visibility = View.GONE
+            updateEditorStatus("Не удалось сохранить вложение. Попробуйте ещё раз.")
         }, onStale = { it.recording?.delete() }) { (attachment, file) ->
             draftImport = null
             val current = captureDraft() ?: run { file?.delete(); return@work }
@@ -637,6 +766,7 @@ class MainActivity : Activity() {
                 recognize(file, attachment, current.id, retry = false)
             } else {
                 file?.delete()
+                if (file != null) updateEditorStatus("Аудио в черновике. Расшифровку можно ввести вручную.")
             }
         }
     }
@@ -673,10 +803,10 @@ class MainActivity : Activity() {
 
     private fun retryAttachment(attachment: Attachment, entryId: String) {
         importing = true
-        statusText?.text = "Открываем аудио…"
+        updateEditorStatus("Открываем аудио…")
         work({ vault.attachmentToCache(attachment) }, onFailure = {
             importing = false
-            statusText?.text = "Не удалось открыть аудио."
+            updateEditorStatus("Не удалось открыть аудио.")
         }, onStale = { it.delete() }) { file ->
             importing = false
             recognize(file, attachment, entryId, retry = true)
@@ -688,14 +818,16 @@ class MainActivity : Activity() {
         val online = polza.connected
         val expected = generation
         transcribing = true
-        statusText?.text = if (online) "Распознаём речь через Polza.ai…" else "Распознаём речь на устройстве…"
+        val mode = if (online) "через Polza.ai" else "на устройстве"
+        updateEditorStatus("Аудио в черновике · распознаём речь $mode…")
         val completed: (Result<String>) -> Unit = { result ->
             file.delete()
             if (generation == expected && screen == Screen.EDITOR && draft?.id == entryId) {
                 transcribing = false
                 result.onSuccess { recognized ->
                     val field = transcriptInput ?: return@onSuccess
-                    statusText?.text = "Расшифровка готова"
+                    updateEditorStatus("Расшифровка готова")
+                    field.visibility = View.VISIBLE
                     if (retry && field.text.isNotBlank()) {
                         preview = AlertDialog.Builder(this).setTitle("Новая расшифровка")
                             .setMessage(recognized)
@@ -707,7 +839,9 @@ class MainActivity : Activity() {
                     } else {
                         field.append(if (field.text.isEmpty()) recognized else "\n\n$recognized")
                     }
-                }.onFailure { statusText?.text = it.message ?: "Не удалось распознать речь." }
+                }.onFailure {
+                    updateEditorStatus("Аудио в черновике. Не удалось распознать речь. Повторите попытку или введите текст вручную.")
+                }
             }
         }
         try {
@@ -718,50 +852,137 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun decodePhoto(attachment: Attachment, maxSize: Int): android.graphics.Bitmap {
+        val file = vault.attachmentToCache(attachment)
+        return try {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                val longest = max(info.size.width, info.size.height)
+                val scale = (maxSize.toFloat() / longest).coerceAtMost(1f)
+                decoder.setTargetSize((info.size.width * scale).roundToInt().coerceAtLeast(1),
+                    (info.size.height * scale).roundToInt().coerceAtLeast(1))
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    private fun addPhotoPreview(attachment: Attachment) {
+        val placeholder = button(attachment.name) { showAttachment(attachment) }
+        val host = FrameLayout(this)
+        host.addView(placeholder, FrameLayout.LayoutParams(-1, -2))
+        add(host, 12)
+        worker.execute {
+            val bitmap = runCatching { decodePhoto(attachment, 720) }.getOrNull()
+            if (bitmap != null) handler.post {
+                if (!host.isAttachedToWindow || isDestroyed) return@post
+                host.removeAllViews()
+                val image = ImageView(this).apply {
+                    setImageBitmap(bitmap)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = rounded(secondarySurfaceColor, 14)
+                    clipToOutline = true
+                    contentDescription = "Открыть фото: ${attachment.name}"
+                    isFocusable = true
+                    setOnClickListener { if (!busy) showAttachment(attachment) }
+                }
+                host.addView(image, FrameLayout.LayoutParams(-1, dp(138)))
+            }
+        }
+    }
+
     private fun showAttachment(attachment: Attachment) {
         stopPlayback()
-        work({ vault.attachmentToCache(attachment) }) { file ->
-            if (attachment.mimeType.startsWith("image/")) {
-                try {
-                    val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
-                        val longest = max(info.size.width, info.size.height)
-                        decoder.setTargetSampleSize((longest / 1600).coerceAtLeast(1))
-                    }
-                    val image = ImageView(this).apply {
-                        adjustViewBounds = true
-                        contentDescription = attachment.name
-                        setImageBitmap(bitmap)
-                    }
-                    preview = AlertDialog.Builder(this).setTitle(attachment.name).setView(image)
-                        .setPositiveButton("Закрыть", null).show()
-                    preview?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                } catch (_: Exception) {
-                    message("Не удалось открыть изображение.")
-                } finally { file.delete() }
-            } else {
-                try {
-                    playbackFile = file
-                    val player = MediaPlayer().apply { setDataSource(file.path) }
-                    playback = player
-                    val dialog = AlertDialog.Builder(this).setTitle(attachment.name)
-                        .setMessage("Подготовка аудио…").setPositiveButton("Закрыть", null).show()
-                    preview = dialog
-                    dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                    dialog.setOnDismissListener { stopPlayback() }
-                    player.setOnPreparedListener {
-                        dialog.setMessage("Воспроизведение")
-                        it.start()
-                    }
-                    player.setOnCompletionListener { dialog.setMessage("Воспроизведение завершено") }
-                    player.setOnErrorListener { _, _, _ ->
-                        dialog.setMessage("Не удалось воспроизвести аудио.")
-                        true
-                    }
-                    player.prepareAsync()
-                } catch (_: Exception) {
-                    stopPlayback()
-                    message("Не удалось открыть аудио.")
+        work({ decodePhoto(attachment, 1600) }) { bitmap ->
+            val image = ImageView(this).apply {
+                adjustViewBounds = true
+                contentDescription = attachment.name
+                setImageBitmap(bitmap)
+            }
+            preview = AlertDialog.Builder(this).setTitle(attachment.name).setView(image)
+                .setPositiveButton("Закрыть", null).show()
+            preview?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun addAudio(attachment: Attachment) {
+        add(audioCard(attachment), 8)
+    }
+
+    private fun audioCard(attachment: Attachment): View {
+        val status = text("Аудиозапись", 13, mutedColor)
+        lateinit var control: ImageButton
+        control = iconButton(R.drawable.ic_journal_play, "Воспроизвести ${attachment.name}") {
+            if (!audio.isRecording && !importing) togglePlayback(attachment, control, status)
+        }
+        stylePlaybackButton(control, false)
+        val description = column().apply {
+            addView(text(attachment.name.substringBeforeLast('.'), 15, textColor))
+            addView(status)
+        }
+        return row().apply {
+            background = rounded(secondarySurfaceColor, 14)
+            setPadding(dp(6), dp(6), dp(10), dp(6))
+            addTool(this, control)
+            addView(description, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+    }
+
+    private fun stylePlaybackButton(control: ImageButton, playing: Boolean, label: String? = null) {
+        control.setImageResource(if (playing) R.drawable.ic_journal_pause else R.drawable.ic_journal_play)
+        control.imageTintList = ColorStateList.valueOf(onPrimaryColor)
+        control.background = RippleDrawable(rippleColor, rounded(primaryColor, 28), null)
+        if (label != null) control.contentDescription = if (playing) "Пауза: $label" else "Воспроизвести $label"
+    }
+
+    private fun togglePlayback(attachment: Attachment, control: ImageButton, status: TextView) {
+        val current = playback
+        if (playbackButton === control && current != null) {
+            if (!playbackReady) return
+            val play = !current.isPlaying
+            if (play) current.start() else current.pause()
+            stylePlaybackButton(control, play, attachment.name)
+            status.text = if (play) "Воспроизведение" else "Пауза"
+            return
+        }
+
+        stopPlayback()
+        playbackButton = control
+        playbackStatus = status
+        status.text = "Открываем аудио…"
+        work({ vault.attachmentToCache(attachment) }, onFailure = {
+            stopPlayback()
+            status.text = "Не удалось открыть аудио"
+        }, onStale = { it.delete() }) { file ->
+            playbackFile = file
+            runCatching {
+                val player = MediaPlayer()
+                playback = player
+                player.setDataSource(file.path)
+                player.setOnPreparedListener {
+                    if (playback !== it) return@setOnPreparedListener
+                    playbackReady = true
+                    it.start()
+                    stylePlaybackButton(control, true, attachment.name)
+                    status.text = "Воспроизведение"
                 }
+                player.setOnCompletionListener {
+                    if (playback === it) {
+                        stylePlaybackButton(control, false, attachment.name)
+                        val seconds = it.duration / 1000
+                        status.text = String.format(locale, "%d:%02d · аудио", seconds / 60, seconds % 60)
+                    }
+                }
+                player.setOnErrorListener { failed, _, _ ->
+                    if (playback === failed) {
+                        stopPlayback()
+                        status.text = "Не удалось воспроизвести аудио"
+                    }
+                    true
+                }
+                player.prepareAsync()
+            }.onFailure {
+                stopPlayback()
+                status.text = "Не удалось открыть аудио"
             }
         }
     }
@@ -769,57 +990,140 @@ class MainActivity : Activity() {
     private fun stopPlayback() {
         val dialog = preview
         preview = null
-        dialog?.setOnDismissListener(null)
         dialog?.dismiss()
         playback?.release()
         playback = null
         playbackFile?.delete()
         playbackFile = null
+        playbackReady = false
+        playbackButton?.let {
+            val name = it.contentDescription.toString().removePrefix("Пауза: ").removePrefix("Воспроизвести ")
+            stylePlaybackButton(it, false, name)
+        }
+        playbackButton = null
+        playbackStatus?.text = "Аудиозапись"
+        playbackStatus = null
     }
 
     private fun showSettings() {
         layout(Screen.SETTINGS)
-        add(button("‹ Лента") { showFeed() }, 10, width = LinearLayout.LayoutParams.WRAP_CONTENT)
-        add(heading("Настройки", 34), 24)
-        val speech = card()
-        speech.addView(heading("Распознавание речи", 22))
-        speech.addView(text(if (polza.connected) "Новые голосовые записи отправляются в Polza.ai для расшифровки GPT-4o Mini Transcribe."
-            else "На устройстве. Для GPT-4o Mini Transcribe отсканируйте QR-код ключа с компьютера.", 15, mutedColor))
-        speech.addView(button(if (polza.connected) "Заменить ключ по QR" else "Подключить по QR") {
-            if (busy) return@button
-            AlertDialog.Builder(this).setTitle("Подключить Polza.ai?")
-                .setMessage("После сканирования новые записи с микрофона будут автоматически отправляться в Polza.ai. Распознавание оплачивается с вашего аккаунта.")
-                .setNegativeButton("Отмена", null)
-                .setPositiveButton("Сканировать") { _, _ ->
-                    picker = POLZA_QR
-                    val options = com.journeyapps.barcodescanner.ScanOptions()
-                        .setDesiredBarcodeFormats("QR_CODE").setBeepEnabled(false)
-                        .setCaptureActivity(KeyScanner::class.java)
-                        .setPrompt("Наведите камеру на QR-код с компьютера")
+        addBar("Дневник", ::showFeed)
+        add(display("Настройки", 32), 20)
+        add(heading("Данные и доступ", 19), 8)
+        val last = lastBackup()
+        add(settingsRow("Резервная копия", last?.let { "Сохранена $it" } ?: "Копий пока нет") {
+            showBackup(fromFeed = false)
+        }, 8)
+        add(settingsRow("Заблокировать дневник", action = ::lock), 16)
+        add(heading("Голосовые заметки", 19), 8)
+        add(settingsRow("Распознавание речи", if (polza.connected) "Polza.ai · облако" else "На устройстве", ::showSpeech), 16)
+        add(heading("Приложение", 19), 8)
+        add(settingsRow("Проверить обновления", "Версия ${BuildConfig.VERSION_NAME}") {
+            updater.checkForUpdates(manual = true)
+        })
+    }
+
+    private fun lastBackup(): String? {
+        val stamp = preferences.getLong("export_time", 0)
+        if (stamp == 0L) return null
+        val date = Instant.ofEpochMilli(stamp).atZone(ZoneId.systemDefault())
+        return "${date.format(fullDateFormat)}, ${date.format(timeFormat)}"
+    }
+
+    private fun showBackup(fromFeed: Boolean, error: String? = null, exported: Boolean = false) {
+        backupFromFeed = fromFeed
+        layout(Screen.BACKUP)
+        addBar(if (fromFeed) "Дневник" else "Данные и доступ", ::closeBackup)
+        add(display("Резервная копия", 32), 16)
+        val last = lastBackup()
+        if (error != null) add(info("Не удалось создать копию", error, error = true), 12)
+        if (exported) add(info("Копия сохранена", "Файл записан в выбранную папку."), 12)
+        add(if (last == null) info("Копий пока нет", "Сохраните файл отдельно от телефона.")
+            else info("Последняя сохранённая копия", last), 16)
+        add(heading("Что сохраняется", 19), 6)
+        add(text("Записи и вложения в одном зашифрованном файле .lifelog. Для открытия нужен мастер-пароль.", 16, mutedColor), 16)
+        add(heading("Куда сохранить", 19), 6)
+        add(text("Место выбирается в системном окне Android. Google Drive появится, если доступен как файловый провайдер.", 16, mutedColor), 16)
+        add(info("Храните несколько датированных файлов", "Дата последнего экспорта указывает, когда файл был сохранён."), 12)
+        addFooter(button("Экспортировать .lifelog", true) { launchPicker(EXPORT, "application/octet-stream") })
+    }
+
+    private fun closeBackup() {
+        if (backupFromFeed) showFeed() else showSettings()
+    }
+
+    private fun showSpeech() {
+        layout(Screen.SPEECH)
+        addBar("Настройки", ::showSettings)
+        add(display("Распознавание речи", 32), 16)
+        if (polza.connected) {
+            add(info("Polza.ai подключён", "Новые записи с микрофона отправляются в Polza.ai для расшифровки."), 16)
+            add(settingsRow("Заменить ключ по QR") { askPolzaConsent() }, 8)
+            add(settingsRow("Отключить и удалить ключ", "Вернуться к локальному режиму") {
+                work({ polza.disconnect() }) { showSpeech() }
+            })
+        } else {
+            add(info("На устройстве", "Аудио не отправляется в Polza.ai."), 16)
+            add(heading("Если распознавание недоступно", 19), 6)
+            add(text("Аудио можно сохранить, а расшифровку ввести вручную.", 16, mutedColor), 16)
+            add(heading("Облачный вариант", 19), 6)
+            add(text("Polza.ai можно подключить отдельно по QR-коду.", 16, mutedColor))
+            addFooter(button("Настроить Polza.ai", true) { askPolzaConsent() })
+        }
+    }
+
+    private fun askPolzaConsent() {
+        preview = AlertDialog.Builder(this).setTitle("Подключить Polza.ai?")
+            .setMessage("Новые записи с микрофона будут автоматически отправляться в Polza.ai для расшифровки. Оплата — с вашего аккаунта.")
+            .setNegativeButton("Не подключать", null)
+            .setPositiveButton("Согласен, открыть сканер") { _, _ ->
+                picker = POLZA_QR
+                val options = com.journeyapps.barcodescanner.ScanOptions()
+                    .setDesiredBarcodeFormats("QR_CODE").setBeepEnabled(false)
+                    .setCaptureActivity(KeyScanner::class.java)
+                    .setPrompt("Наведите камеру на QR-код с компьютера")
+                try {
                     startActivityForResult(options.createScanIntent(this), POLZA_QR)
-                }.show()
+                } catch (_: Exception) {
+                    picker = null
+                    message("Не удалось открыть сканер QR-кодов.")
+                }
+            }.show()
+    }
+
+    private fun showRestore(uri: Uri? = null, filename: String? = null, failed: Boolean = false) {
+        if (vault.isInitialized) {
+            showGate()
+            return
+        }
+        layout(Screen.RESTORE)
+        addBar("Первый запуск", ::showGate)
+        add(label(if (uri == null) "ШАГ 1 ИЗ 2 · ФАЙЛ" else "ШАГ 2 ИЗ 2 · ПАРОЛЬ"), 6)
+        add(display("Восстановить дневник", 32), 12)
+        add(text("Доступно до настройки дневника. Перед восстановлением проверим файл целиком.", 16, mutedColor), 16)
+        if (uri == null) {
+            addFooter(button("Выбрать файл .lifelog", true) { launchPicker(RESTORE, "application/octet-stream") })
+            return
+        }
+        add(info("Выбран файл", filename ?: "Резервная копия .lifelog"), 16)
+        val field = field("", secret = true)
+        addPasswordField(content, "Мастер-пароль", field)
+        if (failed) add(info("Копия не открылась", "Проверьте мастер-пароль или выберите другой файл. Данные не изменены.", error = true), 12)
+        val actions = column()
+        actions.addView(button("Проверить и восстановить", true) {
+            if (field.length() == 0) {
+                field.error = "Введите мастер-пароль."
+                return@button
+            }
+            val password = takeSecret(field)
+            authenticateDevice(binding = true, secret = password, successMessage = "Дневник восстановлен.",
+                onFailure = { showRestore(uri, filename, failed = true) }) { cipher ->
+                input(uri).use { vault.restoreBackup(it, password, cipher) }
+            }
         })
-        if (polza.connected) speech.addView(button("Отключить и удалить ключ") {
-            work({ polza.disconnect() }) { showSettings() }
-        })
-        add(speech, 12)
-        val backups = card()
-        backups.addView(heading("Резервная копия", 22))
-        val last = preferences.getLong("export_time", 0)
-        backups.addView(text(
-            if (last == 0L) "Копия ещё не сохранена."
-            else "Последняя копия · ${dayName(Instant.ofEpochMilli(last).atZone(ZoneId.systemDefault()).toLocalDate())}",
-            15, mutedColor
-        ))
-        backups.addView(text(
-            "Сохраните файл в Google Drive, если он доступен в списке, или скопируйте его с телефона.",
-            15, mutedColor
-        ))
-        backups.addView(button("Экспортировать копию", true) { launchPicker(EXPORT, "application/octet-stream") })
-        add(backups, 12)
-        add(button("Проверить обновления") { updater.checkForUpdates(manual = true) }, 12)
-        add(button("Заблокировать") { lock() }, 12)
-        add(text("Версия ${BuildConfig.VERSION_NAME}", 14, mutedColor))
+        actions.addView(button("Выбрать другой файл") { launchPicker(RESTORE, "application/octet-stream") },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        addFooter(actions)
     }
 
     private fun launchPicker(code: Int, mime: String) {
@@ -848,36 +1152,29 @@ class MainActivity : Activity() {
         if (picker != code) return
         picker = null
         if (result != RESULT_OK) return
-        if (code == POLZA_QR && screen == Screen.SETTINGS) {
+        if (code == POLZA_QR && screen == Screen.SPEECH) {
             val payload = data?.getStringExtra("SCAN_RESULT") ?: return
-            work({ polza.connect(payload) }) { showSettings() }
+            work({ polza.connect(payload) }) { showSpeech() }
             return
         }
         val uri = data?.data ?: return
         when (code) {
-            EXPORT -> if (screen == Screen.FEED || screen == Screen.SETTINGS) exportBackup(uri)
-            RESTORE -> if (screen == Screen.LOCK && !vault.isInitialized) {
-                askForMaster("Восстановление дневника") { password ->
-                    authenticateDevice(binding = true, secret = password, successMessage = "Дневник восстановлен.") { cipher ->
-                        input(uri).use { vault.restoreBackup(it, password, cipher) }
-                    }
-                }
+            EXPORT -> if (screen == Screen.BACKUP) exportBackup(uri)
+            RESTORE -> if (screen == Screen.RESTORE && !vault.isInitialized) {
+                work({ documentName(uri) }) { filename -> showRestore(uri, filename) }
             }
             IMAGE, AUDIO -> if (screen == Screen.EDITOR) {
                 val group = if (code == IMAGE) "image/" else "audio/"
                 val mime = contentResolver.getType(uri)?.takeIf { it.startsWith(group) } ?: "$group*"
                 val fallback = if (code == IMAGE) "Изображение" else "Аудио"
-                val name = runCatching {
-                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                }.getOrNull()?.take(160)?.ifBlank { fallback } ?: fallback
+                val name = documentName(uri) ?: fallback
                 importMedia(uri, name, mime)
             }
         }
     }
 
     private fun exportBackup(uri: Uri) {
-        val origin = screen
+        val fromFeed = backupFromFeed
         askForMaster("Экспорт дневника", onAbandoned = { worker.execute { deleteBackupDocument(uri) } }) { password ->
             work({
                 try {
@@ -889,12 +1186,18 @@ class MainActivity : Activity() {
                     deleteBackupDocument(uri)
                     throw error
                 } finally { wipe(password) }
-            }) {
-                if (origin == Screen.FEED) showFeed() else showSettings()
-                message("Копия сохранена.")
+            }, onFailure = {
+                showBackup(fromFeed, error = "Файл не сохранён. Проверьте пароль, доступ к выбранной папке и состояние записей. Сохраните прежние копии.")
+            }, showErrorToast = false) {
+                showBackup(fromFeed, exported = true)
             }
         }
     }
+
+    private fun documentName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    }.getOrNull()?.take(160)?.takeIf { it.isNotBlank() }
 
     private fun deleteBackupDocument(uri: Uri) {
         runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
@@ -906,9 +1209,9 @@ class MainActivity : Activity() {
 
     private fun askForMaster(title: String, onAbandoned: () -> Unit = {}, action: (CharArray) -> Unit) {
         val fields = column().apply { setPadding(dp(20), 0, dp(20), 0) }
-        val password = field("Мастер-пароль", secret = true)
+        val password = field("", secret = true)
         var submitted = false
-        fields.addView(password)
+        addPasswordField(fields, "Мастер-пароль", password)
         secretDialog = AlertDialog.Builder(this).setTitle(title).setView(fields)
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Продолжить") { _, _ ->
@@ -996,6 +1299,7 @@ class MainActivity : Activity() {
         block: () -> T,
         onFailure: () -> Unit = {},
         onStale: (T) -> Unit = {},
+        showErrorToast: Boolean = true,
         completed: (T) -> Unit
     ): Future<Result<T>>? {
         if (busy) return null
@@ -1011,7 +1315,7 @@ class MainActivity : Activity() {
                 busy = false
                 result.fold(completed) {
                     onFailure()
-                    message(it.message?.take(180) ?: "Не удалось выполнить операцию.")
+                    if (showErrorToast) message(it.message?.take(180) ?: "Не удалось выполнить операцию.")
                 }
                 drainWatchInbox()
             }
@@ -1038,20 +1342,102 @@ class MainActivity : Activity() {
     private fun time(entry: JournalEntry) =
         Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).format(timeFormat)
 
-    private fun card(clickable: Boolean = false) = column().apply {
-        val surface = rounded(surfaceColor, 20)
-        background = if (clickable) RippleDrawable(rippleColor, surface, null) else surface
-        setPadding(dp(16), dp(14), dp(16), dp(14))
-        showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
-        dividerDrawable = GradientDrawable().apply { setSize(1, dp(6)); setColor(Color.TRANSPARENT) }
+    private fun addBar(title: String, back: (() -> Unit)? = null, action: View? = null) {
+        val bar = row().apply {
+            setPadding(dp(12), 0, dp(12), 0)
+            minimumHeight = dp(56)
+        }
+        if (back != null) bar.addView(iconButton(R.drawable.ic_journal_back, "Назад", click = back), LinearLayout.LayoutParams(dp(48), dp(48)))
+        bar.addView(heading(title, 15).apply { setPadding(dp(8), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (action != null) bar.addView(action, LinearLayout.LayoutParams(dp(48), dp(48)))
+        page.addView(bar, 0, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    private fun addFooter(actions: View) {
+        page.addView(divider(), LinearLayout.LayoutParams(-1, dp(1)))
+        page.addView(column().apply {
+            setPadding(dp(20), dp(10), dp(20), dp(8))
+            addView(actions, LinearLayout.LayoutParams(-1, -2))
+        }, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    private fun divider() = View(this).apply {
+        minimumHeight = dp(1)
+        setBackgroundColor(dividerColor)
+    }
+
+    private fun display(value: String, size: Int) = heading(value, size).apply {
+        typeface = Typeface.create("serif", Typeface.NORMAL)
+    }
+
+    private fun iconButton(icon: Int, name: String, outlined: Boolean = false, click: () -> Unit) =
+        ImageButton(this).apply {
+            setImageResource(icon)
+            imageTintList = ColorStateList.valueOf(textColor)
+            contentDescription = name
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            scaleType = ImageView.ScaleType.CENTER
+            val radius = if (outlined) 12 else 24
+            val base = if (outlined) rounded(backgroundColor, radius, outlineColor) else null
+            background = RippleDrawable(rippleColor, base, rounded(Color.WHITE, radius))
+            setOnClickListener { if (!busy && !locking && devicePrompt == null) click() }
+        }
+
+    private fun addTool(row: LinearLayout, view: View) {
+        row.addView(view, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(8) })
+    }
+
+    private fun info(title: String, body: String, error: Boolean = false) = column().apply {
+        background = rounded(if (error) dangerSurface else secondarySurfaceColor, 14)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        if (error) accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        addView(heading(title, 16).apply { if (error) setTextColor(dangerColor) })
+        addView(text(body, 15, if (error) dangerColor else mutedColor))
+    }
+
+    private fun settingsRow(title: String, description: String? = null, action: () -> Unit) =
+        button(if (description == null) title else "$title\n$description", click = action).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+
+    private fun addLabeledField(title: String, input: EditText, after: Int, showLabel: Boolean = true) {
+        input.id = View.generateViewId()
+        if (showLabel) add(heading(title, 15).apply { labelFor = input.id }, 6)
+        else input.contentDescription = title
+        add(input, after)
+    }
+
+    private fun addPasswordField(parent: LinearLayout, title: String, input: EditText) {
+        input.id = View.generateViewId()
+        parent.addView(heading(title, 15).apply { labelFor = input.id },
+            LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        val controls = row()
+        controls.addView(input, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        lateinit var toggle: ImageButton
+        toggle = iconButton(R.drawable.ic_journal_eye, "Показать пароль") {
+            val show = input.transformationMethod != null
+            val selection = input.selectionEnd
+            input.transformationMethod = if (show) null else PasswordTransformationMethod.getInstance()
+            if (selection >= 0) input.setSelection(selection)
+            toggle.contentDescription = if (show) "Скрыть пароль" else "Показать пароль"
+        }
+        controls.addView(toggle, LinearLayout.LayoutParams(dp(48), dp(48)))
+        parent.addView(controls, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
     }
 
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
     private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
 
-    private fun add(view: View, after: Int = 0, width: Int = LinearLayout.LayoutParams.MATCH_PARENT) {
-        content.addView(view, LinearLayout.LayoutParams(width, -2).apply { bottomMargin = dp(after) })
+    private fun add(
+        view: View,
+        after: Int = 0,
+        width: Int = LinearLayout.LayoutParams.MATCH_PARENT,
+        height: Int = LinearLayout.LayoutParams.WRAP_CONTENT
+    ) {
+        content.addView(view, LinearLayout.LayoutParams(width, height).apply { bottomMargin = dp(after) })
     }
 
     private fun text(value: String, size: Int, color: Int) = TextView(this).apply {
@@ -1077,10 +1463,10 @@ class MainActivity : Activity() {
         minHeight = dp(48)
         minimumHeight = dp(48)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setTextColor(if (primary) Color.WHITE else textColor)
+        setTextColor(if (primary) onPrimaryColor else textColor)
         background = RippleDrawable(
             rippleColor,
-            rounded(if (primary) primaryColor else secondarySurfaceColor, 24),
+            rounded(if (primary) primaryColor else secondarySurfaceColor, 14),
             null
         )
         stateListAnimator = null
@@ -1107,6 +1493,7 @@ class MainActivity : Activity() {
                     InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 else -> InputType.TYPE_CLASS_TEXT
             }
+            isSaveEnabled = false
             if (pin || secret) {
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
                 imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
@@ -1137,7 +1524,7 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
-    private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS }
+    private enum class Screen { LOCK, FEED, ENTRY, EDITOR, SETTINGS, BACKUP, SPEECH, RESTORE }
 
     private data class ImportedMedia(val attachment: Attachment, val recording: File?)
 
