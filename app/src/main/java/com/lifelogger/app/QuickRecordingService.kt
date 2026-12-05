@@ -106,7 +106,7 @@ class QuickRecordingService : Service() {
 
     private fun setPhase(value: Phase) {
         phase = value
-        RecordingWidget.refresh(this)
+        CompactRecordingWidget.refresh(this)
     }
 
     private fun complete(message: Int) {

@@ -184,7 +184,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         foreground = true
-        RecordingWidget.refresh(this)
+        CompactRecordingWidget.refresh(this)
         handler.removeCallbacks(lockWhilePicking)
         resumeDeviceAuth?.invoke()
         updater.resumePendingInstall()
@@ -836,7 +836,7 @@ class MainActivity : Activity() {
     @Deprecated("Platform permission callback")
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
-        RecordingWidget.refresh(this)
+        CompactRecordingWidget.refresh(this)
         if (code == MICROPHONE && screen == Screen.EDITOR) {
             if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startRecording()
             else updateEditorStatus("Разрешите доступ к микрофону в настройках Android или добавьте аудиофайл.")
