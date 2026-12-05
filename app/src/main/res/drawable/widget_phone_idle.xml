@@ -1,17 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="48dp" android:height="48dp"
-    android:viewportWidth="48" android:viewportHeight="48">
+    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
     <path
         android:fillColor="@color/lifelogger_icon_background"
-        android:pathData="M8,0 H40 Q48,0 48,8 V40 Q48,48 40,48 H8 Q0,48 0,40 V8 Q0,0 8,0 Z" />
-    <group android:scaleX="1.2" android:scaleY="1.2" android:translateX="9.6" android:translateY="9.6">
-        <path
-            android:fillColor="#FF555C"
-            android:pathData="M6.62,10.79 C8.06,13.62 10.38,15.94 13.21,17.38 L15.41,15.18
-                C15.68,14.91 16.08,14.82 16.43,14.94 C17.55,15.31 18.75,15.51 20,15.51
-                C20.55,15.51 21,15.96 21,16.51 V20 C21,20.55 20.55,21 20,21
-                C10.61,21 3,13.39 3,4 C3,3.45 3.45,3 4,3 H7.5 C8.05,3 8.5,3.45 8.5,4
-                C8.5,5.25 8.7,6.45 9.07,7.57 C9.18,7.92 9.1,8.31 8.82,8.59 Z" />
-    </group>
+        android:pathData="M5,0 H19 Q24,0 24,5 V19 Q24,24 19,24 H5 Q0,24 0,19 V5 Q0,0 5,0 Z" />
+    <path
+        android:strokeColor="#FF555C"
+        android:strokeWidth="1.7"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,4 Q9.5,4 9.5,6.5 V11.5 Q9.5,14 12,14 Q14.5,14 14.5,11.5 V6.5 Q14.5,4 12,4 Z M7,11.5 A5,5 0,0 0,17 11.5 M12,16.5 V20 M9.5,20 H14.5" />
 </vector>

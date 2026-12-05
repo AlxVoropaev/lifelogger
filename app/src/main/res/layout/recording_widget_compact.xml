@@ -5,12 +5,25 @@
     android:layout_height="match_parent"
     android:contentDescription="@string/widget_recording_start">
 
-    <ImageView
-        android:id="@+id/widget_recording_icon"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
         android:layout_gravity="center"
-        android:importantForAccessibility="no"
-        android:scaleType="center"
-        android:src="@drawable/widget_phone_idle" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <ImageView
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:importantForAccessibility="no"
+            android:src="@mipmap/lifelogger_icon" />
+
+        <ImageView
+            android:id="@+id/widget_recording_icon"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:importantForAccessibility="no"
+            android:scaleType="fitCenter"
+            android:src="@drawable/widget_phone_idle" />
+    </LinearLayout>
 </FrameLayout>

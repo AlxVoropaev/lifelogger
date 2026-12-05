@@ -3,6 +3,7 @@ package com.lifelogger.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +13,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
@@ -31,6 +33,7 @@ import android.text.InputType
 import android.text.method.PasswordTransformationMethod
 import android.view.Gravity
 import android.view.View
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
@@ -133,7 +136,7 @@ class MainActivity : Activity() {
     private var playbackButton: ImageButton? = null
     private var playbackStatus: TextView? = null
     private var playbackReady = false
-    private var preview: AlertDialog? = null
+    private var preview: Dialog? = null
     private var secretDialog: AlertDialog? = null
     private var devicePrompt: CancellationSignal? = null
     private var promptSecret: CharArray? = null
@@ -480,7 +483,8 @@ class MainActivity : Activity() {
     }
 
     private fun addAudioQueueCount() {
-        val countView = text("", 16, textColor).apply {
+        val countView = text("", 14, mutedColor).apply {
+            visibility = View.GONE
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         audioQueueCount = countView
@@ -493,9 +497,10 @@ class MainActivity : Activity() {
         worker.execute {
             val count = AudioInbox.pendingCount(applicationContext)
             runOnUiThread {
-                if (!isDestroyed && audioQueueCount === countView && countView.text.toString() != count.toString()) {
-                    countView.contentDescription = "Аудиозаписей в очереди: $count"
-                    countView.text = count.toString()
+                if (!isDestroyed && audioQueueCount === countView) {
+                    val message = if (count > 0) "Аудиозаписей в очереди: $count" else ""
+                    if (countView.text != message) countView.text = message
+                    countView.visibility = if (count > 0) View.VISIBLE else View.GONE
                 }
             }
         }
@@ -1085,14 +1090,50 @@ class MainActivity : Activity() {
     private fun showAttachment(attachment: Attachment) {
         stopPlayback()
         work({ decodePhoto(attachment, 1600) }) { bitmap ->
+            val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+            val backdrop = FrameLayout(this).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setOnClickListener { dialog.dismiss() }
+            }
+            val photo = FrameLayout(this).apply {
+                background = rounded(Color.BLACK, 16)
+                clipToOutline = true
+                isClickable = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
             val image = ImageView(this).apply {
                 adjustViewBounds = true
-                contentDescription = attachment.name
+                maxHeight = (page.height - dp(48)).coerceAtLeast(dp(96))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                contentDescription = "Фотография"
                 setImageBitmap(bitmap)
             }
-            preview = AlertDialog.Builder(this).setTitle(attachment.name).setView(image)
-                .setPositiveButton("Закрыть", null).show()
-            preview?.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            photo.addView(image, FrameLayout.LayoutParams(-1, -2))
+            val close = iconButton(R.drawable.ic_journal_close, "Закрыть фото", click = dialog::dismiss).apply {
+                imageTintList = ColorStateList.valueOf(Color.WHITE)
+                background = RippleDrawable(
+                    ColorStateList.valueOf(0x33FFFFFF),
+                    rounded(0xB3000000.toInt(), 24),
+                    rounded(Color.WHITE, 24)
+                )
+            }
+            photo.minimumHeight = dp(64)
+            photo.addView(close, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(8)
+                marginEnd = dp(8)
+            })
+            val photoWidth = (page.width - dp(32)).coerceIn(dp(120), dp(720))
+            backdrop.addView(photo, FrameLayout.LayoutParams(photoWidth, -2, Gravity.CENTER))
+            dialog.setContentView(backdrop)
+            dialog.setCanceledOnTouchOutside(true)
+            dialog.window?.apply {
+                addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            }
+            preview = dialog
+            dialog.setOnDismissListener { if (preview === dialog) preview = null }
+            dialog.show()
+            dialog.window?.setLayout(-1, -1)
         }
     }
 
@@ -1576,11 +1617,14 @@ class MainActivity : Activity() {
     }
 
     private fun askForMaster(title: String, onAbandoned: () -> Unit = {}, action: (CharArray) -> Unit) {
-        val fields = column().apply { setPadding(dp(20), 0, dp(20), 0) }
+        val fields = column().apply {
+            setPadding(dp(24), dp(20), dp(24), 0)
+            addView(heading(title, 20), LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+        }
         val password = field("", secret = true)
         var submitted = false
         addPasswordField(fields, "Мастер-пароль", password)
-        secretDialog = AlertDialog.Builder(this).setTitle(title).setView(fields)
+        secretDialog = AlertDialog.Builder(this).setView(fields)
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Продолжить") { _, _ ->
                 submitted = true
