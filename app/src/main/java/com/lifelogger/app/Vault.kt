@@ -6,6 +6,8 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import android.util.Base64
+import com.lifelogger.storage.EncryptedSpool
+import com.lifelogger.storage.Mp3Encoder
 import com.lifelogger.storage.syncDirectory
 import org.json.JSONArray
 import org.json.JSONObject
@@ -267,16 +269,9 @@ class Vault(context: Context) {
     }
 
     /** A stable recording ID makes a retry after an interrupted inbox import harmless. */
-    @Synchronized internal fun importQueuedRecording(id: String, timestamp: Long, audio: InputStream, filename: String, mimeType: String) {
-        validId(id)
-        val target = AtomicFile(File(dataDirectory(), "$id.entry"))
-        if (target.baseFile.exists() || File(target.baseFile.path + ".bak").exists()) {
-            val plain = decryptSmall(readAtomic(target, MAX_ENTRY_BYTES + 128), currentKey(), "entry:$id")
-            try { require(parseEntry(JSONObject(String(plain, Charsets.UTF_8))).id == id) }
-            finally { plain.fill(0) }
-            return
-        }
-        val attachment = addAttachment(audio, filename, mimeType)
+    internal fun importQueuedRecording(id: String, timestamp: Long, audio: InputStream, filename: String) {
+        if (readEntry(id) != null) return
+        val attachment = addAudioAttachment(audio, filename)
         saveEntry(JournalEntry(id = id, timestamp = timestamp, attachments = listOf(attachment)))
     }
 
@@ -290,14 +285,117 @@ class Vault(context: Context) {
     @Synchronized fun addAttachment(
         input: InputStream, name: String, mimeType: String, id: String = UUID.randomUUID().toString()
     ): Attachment {
+        return writeAttachment(name, mimeType, id) { copyLimited(input, it, MAX_ATTACHMENT_BYTES) }
+    }
+
+    @Synchronized private fun writeAttachment(name: String, mimeType: String, id: String, write: (OutputStream) -> Long): Attachment {
         validId(id)
         val target = AtomicFile(File(dataDirectory(), "$id.blob"))
         return target.writeChecked { output ->
             val encrypted = ChunkOutput(output, currentKey(), "attachment:$id", random)
-            val size = copyLimited(input, encrypted, MAX_ATTACHMENT_BYTES)
+            val size = write(encrypted)
             encrypted.finish()
             Attachment(id, name.take(255), mimeType.take(128), size)
         }
+    }
+
+    /** Encrypts the original while Android probes and seeks through it, then publishes only MP3. */
+    internal fun addAudioAttachment(
+        input: InputStream, name: String, id: String = UUID.randomUUID().toString(), checkActive: () -> Unit = {}
+    ): Attachment {
+        val folder = synchronized(this) { dataDirectory() }
+        val original = writeAttachment(name, "audio/*", UUID.randomUUID().toString()) {
+            copyLimited(input, it, MAX_ATTACHMENT_BYTES, checkActive)
+        }
+        try {
+            return convertAudio(original, id, checkActive)
+        } finally {
+            AtomicFile(File(folder, "${original.id}.blob")).delete()
+        }
+    }
+
+    private fun convertAudio(original: Attachment, id: String, checkActive: () -> Unit): Attachment {
+        val filename = Mp3Encoder.filename(original.name)
+        return attachmentSource(original).use { source ->
+            Mp3Import(source).use conversion@{ audio ->
+                if (audio.isMp3) {
+                    return@conversion openAttachment(original).use { input ->
+                        writeAttachment(filename, Mp3Encoder.MIME, id) {
+                            copyLimited(input, it, MAX_ATTACHMENT_BYTES, checkActive)
+                        }
+                    }
+                }
+                val encoded = File.createTempFile("lifelogger-audio-", ".sealed", app.cacheDir)
+                try {
+                    EncryptedSpool.write(encoded) { encrypted ->
+                        var size = 0L
+                        audio.encode(object : OutputStream() {
+                            override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
+                            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                                require(size + length <= MAX_ATTACHMENT_BYTES) { "Аудиозапись слишком большая" }
+                                encrypted.write(bytes, offset, length)
+                                size += length
+                            }
+                        }, checkActive)
+                    }
+                    EncryptedSpool.open(encoded).use { input ->
+                        writeAttachment(filename, Mp3Encoder.MIME, id) {
+                            copyLimited(input, it, MAX_ATTACHMENT_BYTES, checkActive)
+                        }
+                    }
+                } finally {
+                    encoded.delete()
+                }
+            }
+        }
+    }
+
+    internal data class AudioMigration(val converted: Int, val failed: Int)
+
+    /** Publish replacement blobs before changing references. A failed conversion keeps its original. */
+    internal fun migrateAudio(checkActive: () -> Unit): AudioMigration {
+        val journal = readEntries(checkActive)
+        val draft = readDraft()
+        val replacements = mutableMapOf<Attachment, Attachment?>()
+        fun migrate(entry: JournalEntry): JournalEntry = entry.copy(attachments = entry.attachments.map { original ->
+            checkActive()
+            if (!original.mimeType.startsWith("audio/") ||
+                (original.mimeType == Mp3Encoder.MIME && original.name.endsWith(".mp3", ignoreCase = true))) {
+                original
+            } else {
+                if (!replacements.containsKey(original)) {
+                    replacements[original] = try {
+                        openAttachment(original).use { copyLimited(it, null, MAX_ATTACHMENT_BYTES, checkActive) }
+                        convertAudio(original, UUID.randomUUID().toString(), checkActive)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                checkActive()
+                replacements[original] ?: original
+            }
+        })
+        val referenced = mutableSetOf<String>()
+        journal.entries.forEach { entry ->
+            val updated = migrate(entry)
+            if (updated != entry) saveEntry(updated)
+            updated.attachments.mapTo(referenced) { it.id }
+        }
+        if (draft != null) {
+            val updated = migrate(draft.entry)
+            if (updated != draft.entry) {
+                val pendingIndex = draft.entry.attachments.indexOfFirst { it.id == draft.pendingTranscriptionId }
+                saveDraft(draft.copy(entry = updated,
+                    pendingTranscriptionId = updated.attachments.getOrNull(pendingIndex)?.id))
+            }
+            updated.attachments.mapTo(referenced) { it.id }
+        }
+        if (journal.corruptEntryCount == 0) {
+            replacements.filterValues { it != null }.keys.filter { it.id !in referenced }.forEach { original ->
+                AtomicFile(File(dataDirectory(), "${original.id}.blob")).delete()
+            }
+        }
+        return AudioMigration(replacements.count { it.value != null }, replacements.count { it.value == null })
     }
 
     /** Provides authenticated in-memory reads, including seeks for Android's media decoder. */
@@ -671,7 +769,7 @@ class Vault(context: Context) {
             return ByteArray(size).also { input.readFully(it) }
         }
         private fun copyLimited(
-            input: InputStream, output: OutputStream, limit: Long, checkActive: () -> Unit = {}
+            input: InputStream, output: OutputStream?, limit: Long, checkActive: () -> Unit = {}
         ): Long {
             val buffer = ByteArray(CHUNK_SIZE)
             var count = 0L
@@ -683,7 +781,7 @@ class Vault(context: Context) {
                     if (n == 0) continue
                     count += n
                     require(count <= limit) { "Файл превышает допустимый размер" }
-                    output.write(buffer, 0, n)
+                    output?.write(buffer, 0, n)
                 }
             } finally { buffer.fill(0) }
         }

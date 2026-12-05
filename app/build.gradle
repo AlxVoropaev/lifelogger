@@ -40,6 +40,7 @@ android {
     buildFeatures { buildConfig true }
     sourceSets.main.java.srcDir rootProject.file('shared/src/main/kotlin')
     sourceSets.main.res.srcDir rootProject.file('shared/src/main/res')
+    sourceSets.main.resources.srcDir rootProject.file('shared/src/main/resources')
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -48,6 +49,7 @@ android {
 kotlin { jvmToolchain(17) }
 
 dependencies {
+    implementation 'de.sciss:jump3r:1.0.5'
     // CaptureManager loads ContextCompat and ActivityCompat when opening the camera.
     implementation 'androidx.core:core:1.15.0'
     implementation 'com.journeyapps:zxing-android-embedded:4.3.0'

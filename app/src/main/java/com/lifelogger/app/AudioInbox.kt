@@ -33,10 +33,15 @@ object AudioInbox {
     private val main = Handler(Looper.getMainLooper())
     private val magic = "LFLWATCH1".toByteArray(Charsets.US_ASCII)
 
-    enum class Source(val directory: String, val filename: String, val mimeType: String) {
-        WATCH("watch-inbox", "Запись с часов.m4a", "audio/mp4"),
-        WIDGET("widget-inbox", "Быстрая запись.wav", "audio/wav"),
-        EDITOR("editor-inbox", "Восстановленная запись.wav", "audio/wav")
+    enum class Source(val directory: String, private val title: String) {
+        WATCH("watch-inbox", "Запись с часов"),
+        WIDGET("widget-inbox", "Быстрая запись"),
+        EDITOR("editor-inbox", "Восстановленная запись");
+
+        val filename get() = "$title.mp3"
+
+        fun owns(attachment: Attachment) = attachment.mimeType.startsWith("audio/") &&
+            attachment.name.substringBeforeLast('.') == title
     }
 
     data class DrainResult(val imported: Int, val failed: Int)
@@ -120,22 +125,10 @@ object AudioInbox {
                     }
                     open(context, id, pending).use { input ->
                         val (timestamp, size) = readMetadata(input)
-                        val media = java.io.PushbackInputStream(input, 12)
-                        val header = ByteArray(minOf(size, 12).toInt()).also { DataInputStream(media).readFully(it) }
-                        media.unread(header)
-                        val wav = header.size == 12 && String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
-                            String(header, 8, 4, Charsets.US_ASCII) == "WAVE"
-                        val mime = if (wav) "audio/wav" else source.mimeType
-                        val filename = if (wav) source.filename.removeSuffix(".m4a").removeSuffix(".wav") + ".wav"
-                            else source.filename
-                        vault.importQueuedRecording(id.toString(), timestamp, media, filename, mime)
+                        vault.importQueuedRecording(id.toString(), timestamp, input, source.filename)
                         // A prior attempt may already have saved the entry without consuming the stream.
-                        if (media.read() != -1) {
-                            val discard = ByteArray(64 * 1024)
-                            try {
-                                while (media.read(discard) != -1) { /* Already validated above. */ }
-                            } finally { discard.fill(0) }
-                        }
+                        copyExactly(input, null, size - input.bytesRead)
+                        require(input.read() == -1) { "Лишние данные в аудиозаписи" }
                         require(input.bytesRead == size) { "Лишние данные в аудиозаписи" }
                     }
                     if (autoTranscribe) transcriptionMarker(root, id.toString()).createNewFile()

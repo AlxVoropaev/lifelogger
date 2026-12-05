@@ -154,9 +154,9 @@ class QuickRecordingService : Service() {
         private fun stageRecording(context: Context, file: File) {
             if (!file.isFile) return
             val (id, timestamp) = file.nameWithoutExtension.split('_', limit = 2)
-            EncryptedRecorder.openWav(file).use { input ->
+            EncryptedRecorder.open(file).use { input ->
                 AudioInbox.stage(context, UUID.fromString(id), timestamp.toLong(),
-                    EncryptedRecorder.wavSize(file), input, AudioInbox.Source.WIDGET, verifyEof = true)
+                    EncryptedRecorder.size(file), input, AudioInbox.Source.WIDGET, verifyEof = true)
             }
             check(file.delete() || !file.exists()) { "Не удалось очистить сохранённую запись." }
         }
@@ -165,7 +165,7 @@ class QuickRecordingService : Service() {
         fun retryRecordings(context: Context): Int {
             val directory = recordingDirectory(context)
             var failed = EncryptedRecorder.recover(directory)
-            directory.listFiles { file -> file.extension == "pcm" }?.forEach { file ->
+            directory.listFiles { file -> EncryptedRecorder.isCapture(file) }?.forEach { file ->
                 if (runCatching { stageRecording(context, file) }.isFailure) failed++
             }
             return failed

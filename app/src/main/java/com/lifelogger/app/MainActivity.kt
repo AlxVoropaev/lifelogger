@@ -61,6 +61,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import com.lifelogger.storage.EncryptedRecorder
 import com.lifelogger.storage.EncryptedSpool
+import com.lifelogger.storage.Mp3Encoder
 import javax.crypto.Cipher
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -493,13 +494,7 @@ class MainActivity : Activity() {
             val job = AudioInbox.nextTranscription(applicationContext, editingId) ?: return@work null
             val prepared = runCatching {
                 val entry = vault.readEntry(job.entryId)?.takeIf { it.transcript.isBlank() }
-                entry?.attachments?.firstOrNull {
-                    val source = job.source
-                    val original = it.name == source.filename && it.mimeType == source.mimeType
-                    val watchWav = source == AudioInbox.Source.WATCH &&
-                        it.name == source.filename.removeSuffix(".m4a") + ".wav" && it.mimeType == "audio/wav"
-                    original || watchWav
-                }
+                entry?.attachments?.firstOrNull(job.source::owns)
             }
             job to prepared
         }) { next ->
@@ -855,11 +850,15 @@ class MainActivity : Activity() {
 
     private fun importMedia(name: String, mime: String, source: Future<File>, captured: Boolean) {
         importing = true
+        val checkActive = sessionCheck()
         draftImport = work({
             val file = source.get()
             try {
                 val attachment = if (captured) addEditorRecording(file) else {
-                    EncryptedSpool.open(file).use { vault.addAttachment(it, name, mime) }
+                    EncryptedSpool.open(file).use {
+                        if (mime.startsWith("audio/")) vault.addAudioAttachment(it, name, checkActive = checkActive)
+                        else vault.addAttachment(it, name, mime)
+                    }
                 }
                 ImportedMedia(attachment, file.takeIf { captured })
             } finally {
@@ -895,8 +894,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addEditorRecording(file: File): Attachment = EncryptedRecorder.openWav(file).use {
-        vault.addAttachment(it, RECORDING_NAME, RECORDING_MIME, file.name.substringBefore('_'))
+    private fun addEditorRecording(file: File): Attachment = EncryptedRecorder.open(file).use {
+        val id = file.name.substringBefore('_')
+        if (file.extension == "mp3") vault.addAttachment(it, RECORDING_NAME, RECORDING_MIME, id)
+        else vault.addAudioAttachment(it, RECORDING_NAME, id)
     }
 
     private fun addTranscriptionAvailability(entry: JournalEntry) {
@@ -1151,10 +1152,29 @@ class MainActivity : Activity() {
         add(settingsRow("Заблокировать дневник", action = ::lock), 16)
         add(heading("Голосовые заметки", 19), 8)
         add(settingsRow("Распознавание речи", if (polza.connected) "Polza.ai · облако" else "Polza.ai не подключён", ::showSpeech), 16)
+        add(settingsRow("Перевести старое аудио в MP3", action = ::confirmAudioMigration), 16)
         add(heading("Приложение", 19), 8)
         add(settingsRow("Проверить обновления", "Версия ${BuildConfig.VERSION_NAME}") {
             updater.checkForUpdates(manual = true)
         })
+    }
+
+    private fun confirmAudioMigration() {
+        if (busy) return
+        preview = AlertDialog.Builder(this).setTitle("Перевести старое аудио в MP3?")
+            .setMessage("Поддерживаемые старые аудиофайлы будут заменены на MP3. Кодирование с потерями может изменить качество звука.")
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Перевести") { _, _ ->
+                if (busy || inboxUpload != null || inboxTranscript != null) {
+                    message("Дождитесь окончания обработки входящих записей.")
+                    return@setPositiveButton
+                }
+                val checkActive = sessionCheck()
+                message("Переводим аудио в MP3. Оставьте дневник открытым.")
+                work({ vault.migrateAudio(checkActive) }) { result ->
+                    message("В MP3 переведено ${result.converted} · ошибок ${result.failed}")
+                }
+            }.show()
     }
 
     private fun lastBackup(): String? {
@@ -1800,8 +1820,8 @@ class MainActivity : Activity() {
         val documents = ThreadPoolExecutor(0, 2, 30, TimeUnit.SECONDS, SynchronousQueue())
         val providerCleanup = ThreadPoolExecutor(0, 4, 30, TimeUnit.SECONDS, SynchronousQueue())
         const val MAX_BACKUP_DOCUMENT = 2L * 1024 * 1024 * 1024 * 1024
-        const val RECORDING_NAME = "Голосовая запись.wav"
-        const val RECORDING_MIME = "audio/wav"
+        const val RECORDING_NAME = "Голосовая запись.mp3"
+        const val RECORDING_MIME = Mp3Encoder.MIME
         const val POLZA_QR = 15
         const val EXPORT = 10
         const val RESTORE = 11

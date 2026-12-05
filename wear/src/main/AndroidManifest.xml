@@ -26,6 +26,7 @@
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.CAPABILITY_CHANGED" />
                 <data android:scheme="wear" android:host="*" android:path="/lifelogger_phone_watch_audio_v1" />
+                <data android:scheme="wear" android:host="*" android:path="/lifelogger_phone_watch_audio_v2" />
             </intent-filter>
         </service>
     </application>

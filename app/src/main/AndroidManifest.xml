@@ -40,6 +40,7 @@
             <intent-filter>
                 <action android:name="com.google.android.gms.wearable.CHANNEL_EVENT" />
                 <data android:scheme="wear" android:host="*" android:path="/lifelogger/watch-audio/v1" />
+                <data android:scheme="wear" android:host="*" android:path="/lifelogger/watch-audio/v2" />
             </intent-filter>
         </service>
     </application>

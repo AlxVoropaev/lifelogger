@@ -66,13 +66,14 @@ internal object WatchSync {
     fun hasQueuedAudio(context: Context): Boolean =
         WatchRecording.directory(context).listFiles()?.any { it.isFile && it.extension in queueExtensions } == true
 
-    private val recordingExtensions = setOf("m4a", "pcm")
+    private val recordingExtensions = setOf("m4a", "pcm", "mp3")
     private val queueExtensions = recordingExtensions + "ready"
 }
 
 class WatchConnectionListener : WearableListenerService() {
     override fun onCapabilityChanged(capabilityInfo: CapabilityInfo) {
-        if (capabilityInfo.name == WatchAudioProtocol.PHONE_CAPABILITY && capabilityInfo.nodes.any { it.isNearby }) {
+        if (capabilityInfo.name in setOf(WatchAudioProtocol.PHONE_CAPABILITY, WatchAudioProtocol.MP3_PHONE_CAPABILITY) &&
+            capabilityInfo.nodes.any { it.isNearby }) {
             WatchSync.schedule(this)
         }
     }
@@ -133,16 +134,21 @@ class WatchSyncJobService : JobService() {
             WatchRecording.recover(context)
             val files = WatchSync.pending(context)
             if (files.isEmpty()) return
-            val capability = Tasks.await(
-                Wearable.getCapabilityClient(context).getCapability(
-                    WatchAudioProtocol.PHONE_CAPABILITY, CapabilityClient.FILTER_REACHABLE
-                ), 15, TimeUnit.SECONDS
-            )
-            val phone = capability.nodes.filter { it.isNearby }.minByOrNull { it.id } ?: return
+            fun reachablePhone(name: String): String? {
+                val capability = Tasks.await(
+                    Wearable.getCapabilityClient(context).getCapability(name, CapabilityClient.FILTER_REACHABLE),
+                    15, TimeUnit.SECONDS
+                )
+                return capability.nodes.filter { it.isNearby }.minByOrNull { it.id }?.id
+            }
+            val mp3Phone = reachablePhone(WatchAudioProtocol.MP3_PHONE_CAPABILITY)
+            val legacyPhone = mp3Phone ?: reachablePhone(WatchAudioProtocol.PHONE_CAPABILITY)
             for (file in files) {
                 if (Thread.currentThread().isInterrupted) break
+                val mp3 = file.extension == "mp3"
+                val phone = (if (mp3) mp3Phone else legacyPhone) ?: continue
                 try {
-                    send(phone.id, file)
+                    send(phone, file, if (mp3) WatchAudioProtocol.MP3_PATH else WatchAudioProtocol.PATH)
                     WatchSync.markDelivered(file.name)
                     if (!file.delete()) Log.w(WatchSync.TAG, "Could not remove delivered audio")
                 } catch (error: InterruptedException) {
@@ -153,15 +159,15 @@ class WatchSyncJobService : JobService() {
             }
         }
 
-        private fun send(nodeId: String, file: File) {
+        private fun send(nodeId: String, file: File, path: String) {
             val nodes = Tasks.await(Wearable.getNodeClient(context).connectedNodes, 15, TimeUnit.SECONDS)
             if (nodes.none { it.id == nodeId && it.isNearby }) throw IOException("Phone is no longer nearby")
             val (id, recordedAt) = file.nameWithoutExtension.split('_', limit = 2)
-            val pcm = file.extension == "pcm"
+            val capture = EncryptedRecorder.isCapture(file)
             val header = WatchAudioProtocol.Header(
-                UUID.fromString(id), recordedAt.toLong(), if (pcm) EncryptedRecorder.wavSize(file) else WatchRecording.clearSize(file)
+                UUID.fromString(id), recordedAt.toLong(), if (capture) EncryptedRecorder.size(file) else WatchRecording.clearSize(file)
             )
-            val channel = Tasks.await(client.openChannel(nodeId, WatchAudioProtocol.PATH), 15, TimeUnit.SECONDS)
+            val channel = Tasks.await(client.openChannel(nodeId, path), 15, TimeUnit.SECONDS)
             openChannel.set(channel)
             val timeout = deadlines.schedule({ client.close(channel) }, 9, TimeUnit.MINUTES)
             var committed = false
@@ -172,7 +178,7 @@ class WatchSyncJobService : JobService() {
                     val output = Tasks.await(client.getOutputStream(channel), 15, TimeUnit.SECONDS)
                     DataOutputStream(BufferedOutputStream(output)).use { stream ->
                         if (response.read() != WatchAudioProtocol.READY) throw IOException("Phone is not ready")
-                        val recording = if (pcm) EncryptedRecorder.openWav(file) else WatchRecording.open(context, file)
+                        val recording = if (capture) EncryptedRecorder.open(file) else WatchRecording.open(context, file)
                         recording.use { audio ->
                             WatchAudioProtocol.write(stream, header, audio)
                         }

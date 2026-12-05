@@ -27,7 +27,7 @@ internal class JournalAudio(
         checkMainThread()
         check(!closed)
         check(recordingDirectory.mkdirs() || recordingDirectory.isDirectory)
-        recorder.start(File(recordingDirectory, "$id.pcm"), 32 * 1024 * 1024, onCaptureEnded)
+        recorder.start(File(recordingDirectory, "$id.mp3"), 32 * 1024 * 1024, onCaptureEnded)
     }
 
     fun finishRecording(): Future<File> {
@@ -91,16 +91,16 @@ internal class JournalAudio(
         fun retryEditorRecordings(context: Context, vault: Vault): Int {
             val directory = editorDirectory(context)
             var failed = EncryptedRecorder.recover(directory)
-            directory.listFiles { file -> file.extension == "pcm" }?.forEach { file ->
+            directory.listFiles { file -> EncryptedRecorder.isCapture(file) }?.forEach { file ->
                 if (runCatching {
                     val (id, timestamp, entryId) = file.nameWithoutExtension.split('_', limit = 3)
                     val draft = runCatching { vault.readDraft()?.entry }.getOrNull()
                     val attachment = draft?.takeIf { it.id == entryId }?.attachments?.firstOrNull { it.id == id }
                         ?: vault.readEntry(entryId)?.attachments?.firstOrNull { it.id == id }
                     if (attachment == null) {
-                        EncryptedRecorder.openWav(file).use { input ->
+                        EncryptedRecorder.open(file).use { input ->
                             AudioInbox.stage(context, UUID.fromString(id), timestamp.toLong(),
-                                EncryptedRecorder.wavSize(file), input, AudioInbox.Source.EDITOR, verifyEof = true)
+                                EncryptedRecorder.size(file), input, AudioInbox.Source.EDITOR, verifyEof = true)
                         }
                     }
                     check(file.delete() || !file.exists())

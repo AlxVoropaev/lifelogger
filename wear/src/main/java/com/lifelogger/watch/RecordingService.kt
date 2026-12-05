@@ -64,7 +64,7 @@ class RecordingService : Service() {
                 .addAction(Notification.Action.Builder(null, "Стоп", stop).build())
                 .build()
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            val file = File(WatchRecording.directory(this), "${UUID.randomUUID()}_${System.currentTimeMillis()}.pcm")
+            val file = File(WatchRecording.directory(this), "${UUID.randomUUID()}_${System.currentTimeMillis()}.mp3")
             wakeLock = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "lifelogger:watch-recording").apply { acquire(60 * 60 * 1000L) }
             recorder.start(file, 120 * 1024 * 1024) { finishRecording() }

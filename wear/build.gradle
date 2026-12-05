@@ -35,6 +35,7 @@ android {
     }
     sourceSets.main.java.srcDir rootProject.file('shared/src/main/kotlin')
     sourceSets.main.res.srcDir rootProject.file('shared/src/main/res')
+    sourceSets.main.resources.srcDir rootProject.file('shared/src/main/resources')
     buildFeatures { buildConfig true }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -44,5 +45,6 @@ android {
 kotlin { jvmToolchain(17) }
 
 dependencies {
+    implementation 'de.sciss:jump3r:1.0.5'
     implementation 'com.google.android.gms:play-services-wearable:20.0.1'
 }

@@ -8,6 +8,8 @@ import java.io.InputStream
 import java.util.UUID
 
 internal object WatchAudioProtocol {
+    const val MP3_PATH = "/lifelogger/watch-audio/v2"
+    const val MP3_PHONE_CAPABILITY = "lifelogger_phone_watch_audio_v2"
     const val PATH = "/lifelogger/watch-audio/v1"
     const val PHONE_CAPABILITY = "lifelogger_phone_watch_audio_v1"
     const val MAX_BYTES = 128L * 1024 * 1024

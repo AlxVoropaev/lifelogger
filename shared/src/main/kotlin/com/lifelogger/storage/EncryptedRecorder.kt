@@ -11,14 +11,16 @@ import android.os.Looper
 import android.system.Os
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.io.SequenceInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.ShortBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
-/** Records PCM into a private encrypted file and synthesizes the WAV header on read. */
+/** Encodes microphone samples directly into a private encrypted MP3 spool. */
 internal class EncryptedRecorder(private val context: Context) : AutoCloseable {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -49,26 +51,28 @@ internal class EncryptedRecorder(private val context: Context) : AutoCloseable {
             recorder.release()
             throw error
         }
-        val partial = File(file.parentFile, file.nameWithoutExtension + ".pcm-part")
+        val partial = File(file.parentFile, file.nameWithoutExtension + ".mp3-part")
         val recording = Capture(recorder, partial, file)
         capture = recording
         active = recording
         recording.finished = worker.submit<File> {
             try {
                 EncryptedSpool.write(partial) { output ->
-                    val buffer = ByteArray(8192)
+                    val samples = ShortArray(4096)
                     try {
-                        var written = 0
-                        while (recording.running && written < maxBytes) {
-                            val count = recorder.read(buffer, 0, minOf(buffer.size, maxBytes - written))
-                            if (count < 0 && recording.running) error("Ошибка микрофона ($count)")
-                            if (count <= 0) break
-                            output.write(buffer, 0, count)
-                            written += count
+                        Mp3Encoder(SAMPLE_RATE, 1, output).use { encoder ->
+                            var remaining = maxBytes / Short.SIZE_BYTES
+                            while (recording.running && remaining > 0) {
+                                val count = recorder.read(samples, 0, minOf(samples.size, remaining))
+                                if (count < 0 && recording.running) error("Ошибка микрофона ($count)")
+                                if (count <= 0) break
+                                encoder.write(ShortBuffer.wrap(samples, 0, count))
+                                remaining -= count
+                            }
+                            encoder.finish()
                         }
-                        check(written > 0) { "Аудиозапись пуста" }
                     } finally {
-                        buffer.fill(0)
+                        samples.fill(0)
                     }
                 }
                 Os.rename(partial.path, file.path)
@@ -112,11 +116,12 @@ internal class EncryptedRecorder(private val context: Context) : AutoCloseable {
         private const val WAV_HEADER = 44
 
         /** Retry publishing fully encrypted captures after a failed rename or process exit. */
+        @Synchronized
         fun recover(directory: File): Int {
             var failed = 0
-            directory.listFiles { file -> file.isFile && file.extension == "pcm-part" }?.forEach { partial ->
+            directory.listFiles { file -> file.isFile && file.extension in partialExtensions }?.forEach { partial ->
                 if (partial != active?.partial) {
-                    val completed = File(directory, partial.nameWithoutExtension + ".pcm")
+                    val completed = File(directory, partial.nameWithoutExtension + "." + partial.extension.removeSuffix("-part"))
                     if (runCatching {
                             verify(partial)
                             RandomAccessFile(partial, "rw").use { it.fd.sync() }
@@ -138,13 +143,21 @@ internal class EncryptedRecorder(private val context: Context) : AutoCloseable {
             }
         }
 
-        fun wavSize(file: File): Long = WAV_HEADER + payloadSize(file)
+        private val partialExtensions = setOf("pcm-part", "mp3-part")
+        private val captureExtensions = setOf("pcm", "mp3")
+        fun isCapture(file: File) = file.isFile && file.extension in captureExtensions
+
+        fun size(file: File): Long = if (file.extension == "pcm") WAV_HEADER + payloadSize(file)
+            else payloadSize(file)
+
+        fun open(file: File): InputStream = if (file.extension == "pcm") openLegacyWav(file)
+            else EncryptedSpool.open(file)
 
         private fun payloadSize(file: File): Long = EncryptedSpool.size(file).also {
             check(it in 1..Int.MAX_VALUE - WAV_HEADER.toLong()) { "Недопустимый размер записи" }
         }
 
-        fun openWav(file: File): java.io.InputStream {
+        private fun openLegacyWav(file: File): InputStream {
             val size = payloadSize(file).toInt()
             val header = ByteBuffer.allocate(WAV_HEADER).order(ByteOrder.LITTLE_ENDIAN).apply {
                 put("RIFF".toByteArray(Charsets.US_ASCII))

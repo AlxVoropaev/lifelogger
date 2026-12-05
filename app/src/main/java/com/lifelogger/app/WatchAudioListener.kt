@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit
 
 class WatchAudioListener : WearableListenerService() {
     override fun onChannelOpened(channel: ChannelClient.Channel) {
-        if (channel.path != WatchAudioProtocol.PATH) return
+        if (channel.path != WatchAudioProtocol.PATH && channel.path != WatchAudioProtocol.MP3_PATH) return
         val channels = Wearable.getChannelClient(this)
         val timeout = deadlines.schedule({ channels.close(channel) }, 9, TimeUnit.MINUTES)
         try {
