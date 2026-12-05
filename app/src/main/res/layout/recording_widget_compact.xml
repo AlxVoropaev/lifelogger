@@ -10,8 +10,7 @@
         android:layout_width="48dp"
         android:layout_height="48dp"
         android:layout_gravity="center"
-        android:background="@drawable/widget_recording_background"
         android:importantForAccessibility="no"
         android:scaleType="center"
-        android:src="@drawable/ic_journal_mic" />
+        android:src="@drawable/widget_phone_idle" />
 </FrameLayout>

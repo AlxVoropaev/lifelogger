@@ -56,8 +56,8 @@ open class RecordingWidget : AppWidgetProvider() {
             val views = RemoteViews(context.packageName, layout).apply {
                 if (compact) {
                     setContentDescription(R.id.widget_recording_button, title)
-                    setImageViewResource(R.id.widget_recording_icon, icon)
-                    setInt(R.id.widget_recording_icon, "setBackgroundResource", background)
+                    setImageViewResource(R.id.widget_recording_icon,
+                        if (recording) R.drawable.widget_phone_recording else R.drawable.widget_phone_idle)
                 } else {
                     setTextViewText(R.id.widget_recording_button, title)
                     setTextViewCompoundDrawablesRelative(R.id.widget_recording_button, icon, 0, 0, 0)
