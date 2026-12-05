@@ -54,7 +54,7 @@ class RecordingService : Service() {
             val open = PendingIntent.getActivity(this, 0, Intent(this, WatchActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
             val stop = PendingIntent.getService(this, 1, Intent(this, RecordingService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
             val notification = Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.watch_icon)
+                .setSmallIcon(R.drawable.lifelogger_notification_icon)
                 .setContentTitle("Идёт запись")
                 .setContentText("Нажмите «Стоп», чтобы сохранить")
                 .setContentIntent(open)

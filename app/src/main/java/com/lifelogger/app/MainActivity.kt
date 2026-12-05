@@ -250,16 +250,9 @@ class MainActivity : Activity() {
     private fun showGate() {
         feedScroll = 0
         layout(Screen.LOCK)
+        if (vault.isInitialized) add(View(this), height = dp(32))
+        add(brandIcon(), 16, width = dp(56), height = dp(56))
         if (vault.isInitialized) {
-            add(View(this), height = dp(32))
-            add(ImageView(this).apply {
-                setImageResource(R.drawable.ic_journal_lock)
-                imageTintList = ColorStateList.valueOf(accentColor)
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-                background = rounded(secondarySurfaceColor, 18)
-                minimumHeight = dp(56)
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }, 16, width = dp(56))
             add(label("LIFELOGGER"), 6)
             add(display("Личный дневник", 32), 12)
             val actions = column()
@@ -515,7 +508,8 @@ class MainActivity : Activity() {
         stopPlayback()
         layout(Screen.FEED)
         val feed = scroll
-        addBar("Lifelogger", action = iconButton(R.drawable.ic_journal_settings, "Настройки") { showSettings() })
+        addBar("Lifelogger", showBrand = true,
+            action = iconButton(R.drawable.ic_journal_settings, "Настройки") { showSettings() })
         addFooter(button("+  Новая запись", true) { openEditor(JournalEntry(), fromFeed = true) })
         work({ vault.readEntries() }) { result ->
             if (screen != Screen.FEED || scroll !== feed) return@work
@@ -1402,15 +1396,21 @@ class MainActivity : Activity() {
     private fun time(entry: JournalEntry) =
         Instant.ofEpochMilli(entry.timestamp).atZone(ZoneId.systemDefault()).format(timeFormat)
 
-    private fun addBar(title: String, back: (() -> Unit)? = null, action: View? = null) {
+    private fun addBar(title: String, back: (() -> Unit)? = null, action: View? = null, showBrand: Boolean = false) {
         val bar = row().apply {
             setPadding(dp(12), 0, dp(12), 0)
             minimumHeight = dp(56)
         }
         if (back != null) bar.addView(iconButton(R.drawable.ic_journal_back, "Назад", click = back), LinearLayout.LayoutParams(dp(48), dp(48)))
+        if (showBrand) bar.addView(brandIcon(), LinearLayout.LayoutParams(dp(32), dp(32)))
         bar.addView(heading(title, 15).apply { setPadding(dp(8), 0, 0, 0) }, LinearLayout.LayoutParams(0, -2, 1f))
         if (action != null) bar.addView(action, LinearLayout.LayoutParams(dp(48), dp(48)))
         page.addView(bar, 0, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    private fun brandIcon() = ImageView(this).apply {
+        setImageResource(R.mipmap.lifelogger_icon)
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
     private fun addFooter(actions: View) {

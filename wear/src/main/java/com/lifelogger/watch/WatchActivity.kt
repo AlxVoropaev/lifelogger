@@ -19,6 +19,7 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.lifelogger.update.ReleaseUpdater
@@ -27,6 +28,7 @@ import java.util.concurrent.Executors
 
 class WatchActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
+    private lateinit var brandIcon: ImageView
     private lateinit var timer: TextView
     private lateinit var status: TextView
     private lateinit var button: ImageButton
@@ -51,6 +53,10 @@ class WatchActivity : Activity() {
             setPadding(dp(26), dp(12), dp(26), dp(12))
             setBackgroundColor(Color.rgb(16, 26, 21))
         }
+        brandIcon = ImageView(this).apply {
+            setImageResource(R.mipmap.lifelogger_icon)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
         timer = TextView(this).apply {
             textSize = 30f
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
@@ -70,6 +76,9 @@ class WatchActivity : Activity() {
             maxLines = 3
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
+        container.addView(brandIcon, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            bottomMargin = dp(4)
+        })
         container.addView(timer, LinearLayout.LayoutParams(-1, -2))
         container.addView(status, LinearLayout.LayoutParams(-1, -2))
         container.addView(button, LinearLayout.LayoutParams(dp(64), dp(64)).apply {
@@ -137,7 +146,9 @@ class WatchActivity : Activity() {
             live -> (SystemClock.elapsedRealtime() - recording.startedAt) / 1000
             else -> recording.durationSeconds
         }
-        val title = if (phase == RecordingService.Phase.IDLE && seconds == 0L && recording.queuedName == null) {
+        val showBrand = phase == RecordingService.Phase.IDLE && seconds == 0L && recording.queuedName == null
+        brandIcon.visibility = if (showBrand) View.VISIBLE else View.GONE
+        val title = if (showBrand) {
             "Life log"
         } else String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
         if (timer.text.toString() != title) timer.text = title

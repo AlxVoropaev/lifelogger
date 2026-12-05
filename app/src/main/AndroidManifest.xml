@@ -8,7 +8,7 @@
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <application android:allowBackup="false" android:label="Дневник" android:icon="@drawable/journal_icon"
+    <application android:allowBackup="false" android:label="Дневник" android:icon="@mipmap/lifelogger_icon"
         android:theme="@style/JournalTheme" android:usesCleartextTraffic="false"
         android:enableOnBackInvokedCallback="false" android:dataExtractionRules="@xml/no_platform_backup">
         <activity android:name=".KeyScanner" android:exported="false" android:theme="@style/zxing_CaptureTheme" />
@@ -28,6 +28,12 @@
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/recording_widget_info" />
+        </receiver>
+        <receiver android:name=".CompactRecordingWidget" android:exported="false" android:label="@string/widget_recording_compact_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/recording_widget_compact_info" />
         </receiver>
         <service android:name=".QuickRecordingService" android:exported="false" android:foregroundServiceType="microphone" />
         <service android:name=".WatchAudioListener" android:exported="true">

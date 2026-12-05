@@ -101,7 +101,7 @@ class QuickRecordingService : Service() {
         val stop = PendingIntent.getService(this, 0,
             Intent(this, QuickRecordingService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_journal_mic)
+            .setSmallIcon(R.drawable.lifelogger_notification_icon)
             .setContentTitle(getString(R.string.widget_recording_in_progress))
             .setOngoing(true)
             .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)

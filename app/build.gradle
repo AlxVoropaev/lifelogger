@@ -39,6 +39,7 @@ android {
 
     buildFeatures { buildConfig true }
     sourceSets.main.java.srcDir rootProject.file('shared/src/main/kotlin')
+    sourceSets.main.res.srcDir rootProject.file('shared/src/main/res')
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
