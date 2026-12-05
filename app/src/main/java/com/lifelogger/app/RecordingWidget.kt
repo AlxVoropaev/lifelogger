@@ -49,7 +49,7 @@ class RecordingWidget : AppWidgetProvider() {
                 }))
                 setInt(R.id.widget_recording_button, "setBackgroundResource",
                     if (recording) R.drawable.widget_recording_active else R.drawable.widget_recording_background)
-                setTextViewCompoundDrawables(R.id.widget_recording_button,
+                setTextViewCompoundDrawablesRelative(R.id.widget_recording_button,
                     if (recording) R.drawable.ic_journal_stop else R.drawable.ic_journal_mic, 0, 0, 0)
                 setOnClickPendingIntent(R.id.widget_recording_button, action)
             }
