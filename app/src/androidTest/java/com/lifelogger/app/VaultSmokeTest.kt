@@ -80,6 +80,16 @@ class VaultSmokeTest : Instrumentation() {
             original.unlockWithMaster(master)
             check(original.readDraft() == draft)
             check(original.entries().toSet() == setOf(first, second))
+            val interrupted = draft.copy(pendingTranscriptionId = voice.id)
+            original.saveDraft(interrupted)
+            original.lock()
+            original.unlockWithMaster(master)
+            check(original.readDraft() == interrupted)
+            check(original.attachmentToCache(voice).let { file ->
+                try { file.readBytes().contentEquals(audio) } finally { file.delete() }
+            })
+            original.saveDraft(draft)
+            check(original.readDraft() == draft)
             draftFile.writeBytes(encryptedDraft.copyOf().apply { this[lastIndex] = (last().toInt() xor 1).toByte() })
             check(runCatching { original.readDraft() }.isFailure)
             check(original.entries().toSet() == setOf(first, second))

@@ -78,6 +78,7 @@ class MainActivity : Activity() {
     private var draftImport: Future<Result<ImportedMedia>>? = null
     private var draftCompletion: Future<Result<Unit>>? = null
     private var draftSaveError: String? = null
+    private var pendingDraftTranscriptionId: String? = null
     private var needsPinMigration = false
     private var locking = false
     private var bodyInput: EditText? = null
@@ -178,8 +179,7 @@ class MainActivity : Activity() {
         if (picker == null) {
             lock()
         } else {
-            captureDraft()?.let { entry ->
-                val checkpoint = JournalDraft(entry, returnToFeed)
+            captureDraftCheckpoint()?.let { checkpoint ->
                 worker.execute { checkpointDraft(checkpoint) }
             }
             handler.postDelayed(lockWhilePicking, 120_000L)
@@ -414,7 +414,18 @@ class MainActivity : Activity() {
             } else null
             saved to original
         }, onFailure = { showFeed() }) { (saved, original) ->
-            if (saved == null) showFeed() else openEditor(saved.entry, saved.fromFeed, original)
+            if (saved == null) {
+                showFeed()
+            } else {
+                openEditor(saved.entry, saved.fromFeed, original)
+                val pending = saved.entry.attachments.firstOrNull {
+                    it.id == saved.pendingTranscriptionId && it.mimeType.startsWith("audio/")
+                }
+                pendingDraftTranscriptionId = pending?.id
+                if (pending != null && polza.connected) {
+                    transcribeAttachment(pending, saved.entry.id, retry = false)
+                }
+            }
             draftSaveError?.let(::message)
             draftSaveError = null
             if (!BuildConfig.DEBUG && foreground) updater.checkForUpdates()
@@ -610,6 +621,7 @@ class MainActivity : Activity() {
 
     private fun openEditor(entry: JournalEntry, fromFeed: Boolean, original: JournalEntry? = entry) {
         draft = entry
+        pendingDraftTranscriptionId = null
         returnToFeed = fromFeed
         editorOriginal = if (fromFeed) null else original
         draftCompletion = null
@@ -725,6 +737,11 @@ class MainActivity : Activity() {
             text = bodyInput?.text?.toString() ?: entry.text,
             transcript = transcriptInput?.text?.toString() ?: entry.transcript
         ).also { draft = it }
+    }
+
+    private fun captureDraftCheckpoint(): JournalDraft? = captureDraft()?.let { entry ->
+        val pending = pendingDraftTranscriptionId?.takeIf { id -> entry.attachments.any { it.id == id } }
+        JournalDraft(entry, returnToFeed, pending)
     }
 
     private fun confirmDiscard() {
@@ -854,20 +871,28 @@ class MainActivity : Activity() {
                 return@button
             }
             if (screen == Screen.ENTRY) openEditor(entry, fromFeed = false)
-            retryAttachment(attachment, entry.id)
+            transcribeAttachment(attachment, entry.id, retry = true)
         }, 8)
     }
 
-    private fun retryAttachment(attachment: Attachment, entryId: String) {
+    private fun transcribeAttachment(attachment: Attachment, entryId: String, retry: Boolean) {
         importing = true
         updateEditorStatus("Открываем аудио…")
         work({ vault.attachmentToCache(attachment) }, onFailure = {
             importing = false
             updateEditorStatus("Не удалось открыть аудио.")
+            finishDraftTranscription(attachment)
         }, onStale = { it.delete() }) { file ->
             importing = false
-            recognize(file, attachment, entryId, retry = true)
+            recognize(file, attachment, entryId, retry)
         }
+    }
+
+    private fun finishDraftTranscription(attachment: Attachment) {
+        if (pendingDraftTranscriptionId != attachment.id) return
+        pendingDraftTranscriptionId = null
+        val checkpoint = captureDraftCheckpoint() ?: return
+        worker.execute { checkpointDraft(checkpoint) }
     }
 
     private fun recognize(file: File, attachment: Attachment, entryId: String, retry: Boolean) {
@@ -897,6 +922,7 @@ class MainActivity : Activity() {
                 }.onFailure {
                     updateEditorStatus("Аудио в черновике. Не удалось распознать речь. Повторите попытку или введите текст вручную.")
                 }
+                finishDraftTranscription(attachment)
             }
         }
         try {
@@ -1293,7 +1319,7 @@ class MainActivity : Activity() {
             showGate()
             return
         }
-        val checkpoint = captureDraft()?.let { JournalDraft(it, returnToFeed) }
+        val checkpoint = captureDraftCheckpoint()
         val pendingImport = draftImport
         val pendingCompletion = draftCompletion
         val recording = if (checkpoint != null && audio.isRecording) audio.finishRecording() else null
@@ -1310,6 +1336,7 @@ class MainActivity : Activity() {
         lastRecording?.delete()
         lastRecording = null
         draft = null
+        pendingDraftTranscriptionId = null
         editorOriginal = null
         draftImport = null
         draftCompletion = null
@@ -1332,8 +1359,13 @@ class MainActivity : Activity() {
                         handler.post { draftSaveError = "Не удалось сохранить вложение в черновике." }
                     }
                     val entry = checkpoint.entry
-                    val attachments = entry.attachments + listOfNotNull(media?.attachment, finishedRecording?.getOrNull())
-                    checkpointDraft(checkpoint.copy(entry = entry.copy(attachments = attachments)))
+                    val finished = finishedRecording?.getOrNull()
+                    val attachments = entry.attachments + listOfNotNull(media?.attachment, finished)
+                    val interruptedAudio = finished ?: media?.attachment?.takeIf { media.recording != null }
+                    checkpointDraft(checkpoint.copy(
+                        entry = entry.copy(attachments = attachments),
+                        pendingTranscriptionId = interruptedAudio?.id ?: checkpoint.pendingTranscriptionId
+                    ))
                 }
             } finally {
                 vault.lock()

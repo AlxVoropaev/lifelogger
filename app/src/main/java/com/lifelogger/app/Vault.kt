@@ -34,7 +34,11 @@ data class JournalEntry(
 
 data class VaultReadResult(val entries: List<JournalEntry>, val corruptEntryCount: Int)
 
-internal data class JournalDraft(val entry: JournalEntry, val fromFeed: Boolean)
+internal data class JournalDraft(
+    val entry: JournalEntry,
+    val fromFeed: Boolean,
+    val pendingTranscriptionId: String? = null
+)
 
 class VaultException(message: String, cause: Throwable? = null) : IOException(message, cause)
 class PinRetryException(val secondsRemaining: Long) : IOException("Повторите через $secondsRemaining сек.")
@@ -225,6 +229,7 @@ class Vault(context: Context) {
     @Synchronized internal fun saveDraft(draft: JournalDraft) {
         val folder = dataDirectory()
         val json = entryJson(draft.entry).put("fromFeed", draft.fromFeed)
+            .put("pendingTranscriptionId", draft.pendingTranscriptionId)
         writeEntryData(draft.entry, json, AtomicFile(File(folder, DRAFT_FILE)), DRAFT_SCOPE, folder)
     }
 
@@ -235,7 +240,10 @@ class Vault(context: Context) {
         val plain = decryptSmall(encoded, currentKey(), DRAFT_SCOPE)
         try {
             val json = JSONObject(String(plain, Charsets.UTF_8))
-            return JournalDraft(parseEntry(json), json.getBoolean("fromFeed"))
+            return JournalDraft(
+                parseEntry(json), json.getBoolean("fromFeed"),
+                json.optString("pendingTranscriptionId").takeIf { it.isNotEmpty() }
+            )
         } finally { plain.fill(0) }
     }
 
