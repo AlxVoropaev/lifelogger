@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="widget_recording_name">Быстрая запись</string>
+    <string name="widget_recording_compact_name">Микрофон</string>
     <string name="widget_recording_description">Запуск и остановка записи аудио с главного экрана</string>
     <string name="widget_recording_start">Записать</string>
     <string name="widget_recording_stop">Стоп</string>

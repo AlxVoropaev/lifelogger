@@ -16,19 +16,23 @@ import android.os.ResultReceiver
 import android.widget.RemoteViews
 import android.widget.Toast
 
-class RecordingWidget : AppWidgetProvider() {
+open class RecordingWidget : AppWidgetProvider() {
+    protected open val compact = false
+
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-        update(context, manager, ids)
+        update(context, manager, ids, compact)
     }
 
     companion object {
         fun refresh(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
             val ids = manager.getAppWidgetIds(ComponentName(context, RecordingWidget::class.java))
-            update(context, manager, ids)
+            update(context, manager, ids, compact = false)
+            val compactIds = manager.getAppWidgetIds(ComponentName(context, CompactRecordingWidget::class.java))
+            update(context, manager, compactIds, compact = true)
         }
 
-        private fun update(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        private fun update(context: Context, manager: AppWidgetManager, ids: IntArray, compact: Boolean) {
             if (ids.isEmpty()) return
             val recording = QuickRecordingService.phase == QuickRecordingService.Phase.RECORDING
             val saving = QuickRecordingService.phase == QuickRecordingService.Phase.SAVING
@@ -41,21 +45,33 @@ class RecordingWidget : AppWidgetProvider() {
                     context, 0, Intent(context, WidgetMicrophonePermission::class.java), PendingIntent.FLAG_IMMUTABLE
                 )
             }
-            val views = RemoteViews(context.packageName, R.layout.recording_widget).apply {
-                setTextViewText(R.id.widget_recording_button, context.getString(when {
-                    saving -> R.string.widget_recording_saving
-                    recording -> R.string.widget_recording_stop
-                    else -> R.string.widget_recording_start
-                }))
-                setInt(R.id.widget_recording_button, "setBackgroundResource",
-                    if (recording) R.drawable.widget_recording_active else R.drawable.widget_recording_background)
-                setTextViewCompoundDrawablesRelative(R.id.widget_recording_button,
-                    if (recording) R.drawable.ic_journal_stop else R.drawable.ic_journal_mic, 0, 0, 0)
+            val title = context.getString(when {
+                saving -> R.string.widget_recording_saving
+                recording -> R.string.widget_recording_stop
+                else -> R.string.widget_recording_start
+            })
+            val icon = if (recording) R.drawable.ic_journal_stop else R.drawable.ic_journal_mic
+            val background = if (recording) R.drawable.widget_recording_active else R.drawable.widget_recording_background
+            val layout = if (compact) R.layout.recording_widget_compact else R.layout.recording_widget
+            val views = RemoteViews(context.packageName, layout).apply {
+                if (compact) {
+                    setContentDescription(R.id.widget_recording_button, title)
+                    setImageViewResource(R.id.widget_recording_icon, icon)
+                    setInt(R.id.widget_recording_icon, "setBackgroundResource", background)
+                } else {
+                    setTextViewText(R.id.widget_recording_button, title)
+                    setTextViewCompoundDrawablesRelative(R.id.widget_recording_button, icon, 0, 0, 0)
+                    setInt(R.id.widget_recording_button, "setBackgroundResource", background)
+                }
                 setOnClickPendingIntent(R.id.widget_recording_button, action)
             }
             manager.updateAppWidget(ids, views)
         }
     }
+}
+
+class CompactRecordingWidget : RecordingWidget() {
+    override val compact = true
 }
 
 /** Opened only when Android needs the user to grant microphone access. */
