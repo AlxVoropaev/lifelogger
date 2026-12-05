@@ -3,6 +3,7 @@ package com.lifelogger.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -10,9 +11,13 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+import android.hardware.biometrics.BiometricPrompt
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
@@ -37,6 +42,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.Executors
+import javax.crypto.Cipher
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -71,6 +77,9 @@ class MainActivity : Activity() {
     private var playbackFile: File? = null
     private var preview: AlertDialog? = null
     private var secretDialog: AlertDialog? = null
+    private var devicePrompt: CancellationSignal? = null
+    private var promptSecret: CharArray? = null
+    private var resumeDeviceAuth: (() -> Unit)? = null
     private var lastRecording: File? = null
     private var transcribing = false
 
@@ -93,17 +102,21 @@ class MainActivity : Activity() {
         super.onResume()
         foreground = true
         handler.removeCallbacks(lockWhilePicking)
+        resumeDeviceAuth?.invoke()
         updater.resumePendingInstall()
     }
 
     override fun onStop() {
         super.onStop()
         foreground = false
+        // Android may place the credential screen above this locked activity.
+        if (devicePrompt != null) return
         if (picker == null) lock() else handler.postDelayed(lockWhilePicking, 120_000L)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        clearDevicePrompt()
         handler.removeCallbacks(lockWhilePicking)
         stopPlayback()
         audio.close()
@@ -153,49 +166,131 @@ class MainActivity : Activity() {
     private fun showGate() {
         layout(Screen.LOCK)
         add(text("Личный дневник", 43, INK, serif = true), 10)
-        add(text(
-            if (vault.isInitialized) "Введите PIN, чтобы открыть записи."
-            else "Записи хранятся на телефоне. Мастер-пароль понадобится для восстановления из копии.",
-            16, MUTED
-        ), 26)
+        if (vault.isInitialized) {
+            if (vault.needsPinMigration()) {
+                add(text("Для перехода на вход через Android один раз введите прежний PIN дневника или мастер-пароль.", 16, MUTED), 26)
+                val pin = field("Прежний PIN дневника", pin = true)
+                add(pin, 12)
+                add(button("Перейти на системный вход", true) {
+                    rebindDevice(takeSecret(pin), legacyPin = true)
+                }, 12)
+            } else {
+                add(text("Откройте дневник отпечатком пальца или кодом блокировки телефона.", 16, MUTED), 26)
+                add(button("Открыть дневник", true) {
+                    authenticateDevice { cipher -> vault.unlockWithDevice(cipher) }
+                }, 12)
+            }
+            add(button("Восстановить вход мастер-паролем") {
+                askForMaster("Восстановление входа") { password -> rebindDevice(password) }
+            })
+            return
+        }
 
-        val pin = field("PIN · 4–12 цифр", pin = true)
-        val initialized = vault.isInitialized
-        val master = if (initialized) null else field("Мастер-пароль · от 12 символов", secret = true)
-        val confirmation = if (initialized) null else field("Повторите мастер-пароль", secret = true)
-        add(pin, 12)
-        master?.let { add(it, 12) }
-        confirmation?.let { add(it, 18) }
-        add(button(if (initialized) "Открыть дневник" else "Создать дневник", true) {
-            val value = takeSecret(pin)
-            val password = master?.let(::takeSecret)
-            val repeated = confirmation?.let(::takeSecret)
-            if (password != null && repeated != null && !password.contentEquals(repeated)) {
-                wipe(value, password, repeated)
-                message("Мастер-пароли не совпадают.")
+        add(text("Создайте мастер-пароль для восстановления дневника. Для обычного входа используйте блокировку Android.", 16, MUTED), 26)
+        val master = field("Мастер-пароль · от 12 символов", secret = true)
+        val confirmation = field("Повторите мастер-пароль", secret = true)
+        add(master, 12)
+        add(confirmation, 18)
+        add(button("Создать дневник", true) {
+            val password = takeSecret(master)
+            val repeated = takeSecret(confirmation)
+            val matches = password.contentEquals(repeated)
+            wipe(repeated)
+            if (!matches || password.size !in 12..1024) {
+                wipe(password)
+                message(if (!matches) "Мастер-пароли не совпадают." else "Мастер-пароль должен содержать от 12 до 1024 символов.")
                 return@button
             }
-            wipe(repeated)
-            work({
-                try {
-                    if (password == null) vault.unlock(value) else vault.setup(value, password)
-                    check(vault.isUnlocked) { "Не удалось открыть дневник." }
-                } finally { wipe(value, password) }
-            }) { afterUnlock() }
+            authenticateDevice(binding = true, secret = password) { cipher -> vault.setup(password, cipher) }
         }, 12)
-        if (initialized) {
-            add(button("Сбросить PIN") { askForMaster(reset = true) { masterPassword, newPin ->
-                work({
-                    try {
-                        vault.resetPin(masterPassword, requireNotNull(newPin))
-                        vault.lock()
-                    }
-                    finally { wipe(masterPassword, newPin) }
-                }) { showGate(); message("PIN обновлён.") }
-            } })
-        } else {
-            add(button("Восстановить из копии") { launchPicker(RESTORE, "application/octet-stream") })
+        add(button("Восстановить из копии") { launchPicker(RESTORE, "application/octet-stream") })
+    }
+
+    private fun rebindDevice(secret: CharArray, legacyPin: Boolean = false) {
+        authenticateDevice(binding = true, secret = secret) { cipher ->
+            if (legacyPin) vault.unlockWithLegacyPin(secret) else vault.unlockWithMaster(secret)
+            try {
+                vault.bindDevice(cipher)
+            } catch (error: Exception) {
+                vault.lock()
+                throw error
+            }
         }
+    }
+
+    private fun authenticateDevice(
+        binding: Boolean = false,
+        secret: CharArray? = null,
+        successMessage: String? = null,
+        action: (Cipher) -> Unit
+    ) {
+        if (!foreground || devicePrompt != null || busy) {
+            wipe(secret)
+            return
+        }
+        if (!getSystemService(KeyguardManager::class.java).isDeviceSecure) {
+            wipe(secret)
+            message("Настройте PIN, пароль или графический ключ в настройках блокировки Android.")
+            return
+        }
+
+        val signal = CancellationSignal()
+        devicePrompt = signal
+        promptSecret = secret
+        try {
+            val cipher = if (binding) vault.prepareDeviceBinding() else vault.prepareDeviceUnlock()
+            BiometricPrompt.Builder(this)
+                .setTitle(if (binding) "Настроить вход в дневник" else "Открыть дневник")
+                .setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
+                .build()
+                .authenticate(BiometricPrompt.CryptoObject(cipher), signal, mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            if (devicePrompt !== signal) return
+                            val authenticatedCipher = result.cryptoObject?.cipher
+                            if (authenticatedCipher == null) {
+                                clearDevicePrompt()
+                                message("Android не подтвердил доступ к ключу. Попробуйте снова.")
+                                return
+                            }
+                            resumeDeviceAuth = {
+                                // The worker now owns the secret and clears it even if the screen closes.
+                                promptSecret = null
+                                devicePrompt = null
+                                resumeDeviceAuth = null
+                                work({
+                                    try { action(authenticatedCipher) } finally { wipe(secret) }
+                                }) {
+                                    afterUnlock()
+                                    successMessage?.let(::message)
+                                }
+                            }
+                            if (foreground) resumeDeviceAuth?.invoke()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            if (devicePrompt !== signal) return
+                            clearDevicePrompt()
+                            if (foreground && errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED &&
+                                errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED) {
+                                message(errString.toString())
+                            }
+                        }
+                    })
+        } catch (_: Exception) {
+            clearDevicePrompt()
+            message(if (binding) "Не удалось настроить вход через Android. Попробуйте снова."
+                else "Ключ устройства недоступен. Восстановите вход мастер-паролем.")
+        }
+    }
+
+    private fun clearDevicePrompt() {
+        val signal = devicePrompt
+        devicePrompt = null
+        resumeDeviceAuth = null
+        wipe(promptSecret)
+        promptSecret = null
+        signal?.cancel()
     }
 
     private fun afterUnlock() {
@@ -608,7 +703,7 @@ class MainActivity : Activity() {
         }
         val uri = data?.data ?: return
         when (code) {
-            EXPORT -> if (screen == Screen.SETTINGS) askForMaster { password, _ ->
+            EXPORT -> if (screen == Screen.SETTINGS) askForMaster("Экспорт дневника") { password ->
                 work({
                     try {
                         requireNotNull(contentResolver.openOutputStream(uri, "wt")) {
@@ -625,13 +720,9 @@ class MainActivity : Activity() {
                 }
             }
             RESTORE -> if (screen == Screen.LOCK && !vault.isInitialized) {
-                askForMaster(restore = true) { password, pin ->
-                    work({
-                        try { input(uri).use { vault.restoreBackup(it, password, requireNotNull(pin)) } }
-                        finally { wipe(password, pin) }
-                    }) {
-                        if (vault.isUnlocked) afterUnlock() else showGate()
-                        message("Дневник восстановлен.")
+                askForMaster("Восстановление дневника") { password ->
+                    authenticateDevice(binding = true, secret = password, successMessage = "Дневник восстановлен.") { cipher ->
+                        input(uri).use { vault.restoreBackup(it, password, cipher) }
                     }
                 }
             }
@@ -652,27 +743,21 @@ class MainActivity : Activity() {
         "Не удалось открыть файл."
     }
 
-    private fun askForMaster(reset: Boolean = false, restore: Boolean = false, action: (CharArray, CharArray?) -> Unit) {
+    private fun askForMaster(title: String, action: (CharArray) -> Unit) {
         val fields = column().apply { setPadding(dp(20), 0, dp(20), 0) }
         val password = field("Мастер-пароль", secret = true)
-        val pin = if (reset || restore) field("Новый PIN · 4–12 цифр", pin = true) else null
         fields.addView(password)
-        pin?.let(fields::addView)
-        val title = when {
-            reset -> "Сброс PIN"
-            restore -> "Восстановление дневника"
-            else -> "Экспорт дневника"
-        }
         secretDialog = AlertDialog.Builder(this).setTitle(title).setView(fields)
             .setNegativeButton("Отмена", null)
-            .setPositiveButton("Продолжить") { _, _ -> action(takeSecret(password), pin?.let(::takeSecret)) }
+            .setPositiveButton("Продолжить") { _, _ -> action(takeSecret(password)) }
             .show().also {
                 it.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                it.setOnDismissListener { password.text.clear(); pin?.text?.clear(); secretDialog = null }
+                it.setOnDismissListener { password.text.clear(); secretDialog = null }
             }
     }
 
     private fun lock() {
+        clearDevicePrompt()
         if (screen == Screen.LOCK && !busy) {
             secretDialog?.dismiss()
             picker = null
@@ -768,7 +853,7 @@ class MainActivity : Activity() {
             null
         )
         setPadding(dp(12), dp(8), dp(12), dp(8))
-        setOnClickListener { if (!busy) click() }
+        setOnClickListener { if (!busy && devicePrompt == null) click() }
     }
 
     private fun field(hintText: String, pin: Boolean = false, secret: Boolean = false, multiline: Boolean = false) =

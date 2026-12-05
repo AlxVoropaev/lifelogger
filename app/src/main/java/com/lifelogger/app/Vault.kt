@@ -2,6 +2,7 @@ package com.lifelogger.app
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import android.util.Base64
@@ -39,7 +40,7 @@ class PinRetryException(val secondsRemaining: Long) : IOException("Повтор�
 /**
  * Local-only vault. Call its synchronous methods on a worker thread. A random 256-bit data key
  * encrypts each entry and attachment independently. The master password wraps that key for
- * recovery; PIN wrapping additionally requires this installation's Android Keystore key.
+ * recovery. System authentication authorizes each use of a separate Android Keystore key.
  *
  * Only encrypted bytes are written to noBackupFilesDir. attachmentToCache is the intentional
  * plaintext exception: the caller must remove playback cache on lock/background and cold start.
@@ -59,12 +60,11 @@ class Vault(context: Context) {
 
     val isInitialized: Boolean
         get() = File(root, "vault.json").exists() || File(root, "vault.json.bak").exists()
-    val isUnlocked: Boolean
-        @Synchronized get() = dataKey != null
+    @Synchronized fun needsPinMigration(): Boolean =
+        isInitialized && runCatching { readConfig().has("pinDevice") }.getOrDefault(false)
 
-    @Synchronized fun setup(pin: CharArray, masterPassword: CharArray) {
+    @Synchronized fun setup(masterPassword: CharArray, deviceCipher: Cipher) {
         require(!isInitialized) { "Хранилище уже создано" }
-        validatePin(pin)
         validateMaster(masterPassword)
         root.mkdirs()
         val key = randomBytes(32)
@@ -72,7 +72,7 @@ class Vault(context: Context) {
         val folder = File(root, directory)
         check(folder.mkdirs()) { "Не удалось создать хранилище" }
         try {
-            val c = makeConfig(key, directory, pin, masterPassword)
+            val c = makeConfig(key, directory, masterPassword, deviceCipher)
             writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
             config = c
             dataKey = key
@@ -83,12 +83,14 @@ class Vault(context: Context) {
         }
     }
 
-    @Synchronized fun unlock(pin: CharArray) {
+    @Synchronized fun unlockWithLegacyPin(pin: CharArray) {
         validatePin(pin)
         enforcePinDelay()
         val c = readConfig()
         val candidate = try {
-            val inner = decryptSmall(unbase64(c.getString("pinDevice")), deviceKey(false), "pin-device")
+            val legacyKey = loadKeyStore().getKey("${app.packageName}.vault.pin.v1", null) as? SecretKey
+                ?: throw VaultException("Ключ устройства отсутствует")
+            val inner = decryptSmall(unbase64(c.getString("pinDevice")), legacyKey, "pin-device")
             val kek = derive(pin, unbase64(c.getString("pinSalt")), ITERATIONS)
             try { decryptSmall(inner, SecretKeySpec(kek, "AES"), "pin-key") }
             finally { kek.fill(0); inner.fill(0) }
@@ -111,18 +113,61 @@ class Vault(context: Context) {
         dataKey = key
     }
 
-    @Synchronized fun resetPin(masterPassword: CharArray, newPin: CharArray) {
-        validatePin(newPin)
+    @Synchronized fun prepareDeviceUnlock(): Cipher {
         val c = readConfig()
-        val key = masterKey(c, masterPassword)
-        try {
-            addPin(c, key, newPin)
-            writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
-            lock()
-            config = c
-            dataKey = key.copyOf()
-            clearPinFailures()
-        } finally { key.fill(0) }
+        val wrapped = unbase64(c.getString("deviceWrap"))
+        require(wrapped.size == 60) { "Повреждён ключ хранилища" }
+        val key = loadKeyStore().getKey(deviceAlias, null) as? SecretKey
+            ?: throw VaultException("Ключ устройства недоступен. Восстановите вход мастер-паролем.")
+        return Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, wrapped.copyOfRange(0, 12)))
+        }
+    }
+
+    @Synchronized fun unlockWithDevice(cipher: Cipher) {
+        val c = readConfig()
+        val wrapped = unbase64(c.getString("deviceWrap"))
+        require(wrapped.size == 60 && wrapped.copyOfRange(0, 12).contentEquals(cipher.iv))
+        cipher.updateAAD(deviceScope(c))
+        val key = cipher.doFinal(wrapped, 12, wrapped.size - 12)
+        lock()
+        config = c
+        dataKey = key
+    }
+
+    @Synchronized fun prepareDeviceBinding(): Cipher {
+        val store = loadKeyStore()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val existing = store.getKey(deviceAlias, null) as? SecretKey
+        if (existing != null) {
+            try {
+                cipher.init(Cipher.ENCRYPT_MODE, existing)
+                return cipher
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                store.deleteEntry(deviceAlias)
+            }
+        }
+        val key = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(deviceAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setUserAuthenticationRequired(true)
+                .setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL)
+                .build())
+        }.generateKey()
+        return cipher.apply { init(Cipher.ENCRYPT_MODE, key) }
+    }
+
+    @Synchronized fun bindDevice(cipher: Cipher) {
+        val key = dataKey ?: throw VaultException("Хранилище заблокировано")
+        val updated = readConfig()
+        addDeviceBinding(updated, key, cipher)
+        updated.remove("pinSalt")
+        updated.remove("pinDevice")
+        writeAtomic(metadata, updated.toString().toByteArray(Charsets.UTF_8))
+        config = updated
+        clearPinFailures()
     }
 
     @Synchronized fun lock() {
@@ -262,9 +307,8 @@ class Vault(context: Context) {
      * Imports only into an uninitialized vault. Everything is verified in an encrypted staging
      * directory first; metadata is published last. Wrong passwords/truncation never replace data.
      */
-    @Synchronized fun restoreBackup(input: InputStream, masterPassword: CharArray, newPin: CharArray) {
+    @Synchronized fun restoreBackup(input: InputStream, masterPassword: CharArray, deviceCipher: Cipher) {
         require(!isInitialized) { "Восстановление возможно только в пустое хранилище. Текущие записи сохранены." }
-        validatePin(newPin)
         validateMaster(masterPassword)
         val raw = DataInputStream(input)
         val magic = ByteArray(BACKUP_MAGIC.size).also { raw.readFully(it) }
@@ -283,6 +327,7 @@ class Vault(context: Context) {
         val staging = File(root, directory).apply { check(mkdirs()) }
         var committed = false
         try {
+            val c = makeConfig(localKey, directory, masterPassword, deviceCipher)
             val records = DataInputStream(ChunkInput(input, SecretKeySpec(backupKey, "AES"), "portable-backup-v1"))
             val entryCount = records.readInt().also { require(it in 0..MAX_ENTRIES) }
             val referencedAttachments = HashMap<String, Attachment>()
@@ -323,7 +368,6 @@ class Vault(context: Context) {
             // Reading EOF verifies the final authenticated chunk, so truncation is never accepted.
             require(records.read() == -1) { "Лишние данные в резервной копии" }
             referencedAttachments.values.forEach { require(attachments[it.id] == it) { "В резервной копии отсутствует вложение" } }
-            val c = makeConfig(localKey, directory, newPin, masterPassword)
             writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
             committed = true
             lock()
@@ -339,26 +383,24 @@ class Vault(context: Context) {
         }
     }
 
-    private fun makeConfig(key: ByteArray, directory: String, pin: CharArray, master: CharArray): JSONObject {
+    private fun makeConfig(key: ByteArray, directory: String, master: CharArray, deviceCipher: Cipher): JSONObject {
         val salt = randomBytes(16)
         val kek = derive(master, salt, ITERATIONS)
         val c = try {
             JSONObject().put("version", 1).put("directory", directory).put("iterations", ITERATIONS)
                 .put("masterSalt", base64(salt)).put("masterWrap", base64(encryptSmall(key, SecretKeySpec(kek, "AES"), "master-key")))
         } finally { kek.fill(0) }
-        addPin(c, key, pin)
+        addDeviceBinding(c, key, deviceCipher)
         return c
     }
 
-    private fun addPin(c: JSONObject, key: ByteArray, pin: CharArray) {
-        val salt = randomBytes(16)
-        val kek = derive(pin, salt, ITERATIONS)
-        try {
-            val inner = encryptSmall(key, SecretKeySpec(kek, "AES"), "pin-key")
-            try { c.put("pinSalt", base64(salt)).put("pinDevice", base64(encryptSmall(inner, deviceKey(true), "pin-device"))) }
-            finally { inner.fill(0) }
-        } finally { kek.fill(0) }
+    private fun addDeviceBinding(c: JSONObject, key: ByteArray, cipher: Cipher) {
+        require(cipher.iv.size == 12)
+        cipher.updateAAD(deviceScope(c))
+        c.put("deviceWrap", base64(cipher.iv + cipher.doFinal(key)))
     }
+
+    private fun deviceScope(c: JSONObject) = "system-device-key:${c.getString("directory")}".toByteArray(Charsets.UTF_8)
 
     private fun masterKey(c: JSONObject, master: CharArray): ByteArray {
         val iterations = c.getInt("iterations")
@@ -386,17 +428,8 @@ class Vault(context: Context) {
             .also { check(it.isDirectory) { "Файлы хранилища отсутствуют" } }
     }
 
-    private fun deviceKey(create: Boolean): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val alias = "${app.packageName}.vault.pin.v1"
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        check(create) { "Ключ устройства отсутствует" }
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setRandomizedEncryptionRequired(true).build())
-        }.generateKey()
-    }
+    private val deviceAlias get() = "${app.packageName}.vault.system.v1"
+    private fun loadKeyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
     private fun enforcePinDelay() {
         val file = AtomicFile(File(root, "pin-delay.json"))
