@@ -522,18 +522,101 @@ class Vault(context: Context) {
             restored?.keys()?.asSequence()?.associateWith { restored.getString(it) }.orEmpty())
     }
 
-    /** Verify every selected month before publishing the local vault. */
+    /** Reads the portable .lifelog format after its magic header. */
+    private fun restoreLegacyBackup(
+        raw: DataInputStream, masterPassword: CharArray, deviceCipher: Cipher, checkActive: () -> Unit
+    ) {
+        val iterations = raw.readInt()
+        require(iterations in MIN_ITERATIONS..MAX_ITERATIONS) { "Неподдерживаемые параметры шифрования" }
+        val salt = ByteArray(16).also { raw.readFully(it) }
+        val kek = derive(masterPassword, salt, iterations)
+        val backupKey = try {
+            decryptSmall(readSized(raw, 128), SecretKeySpec(kek, "AES"), "master-key").also { require(it.size == 32) }
+        } catch (e: Exception) { throw VaultException("Неверный мастер-пароль или повреждена копия", e) }
+        finally { kek.fill(0) }
+        val localKey = randomBytes(32)
+        val directory = "data-${UUID.randomUUID()}"
+        try {
+            stageRecovery(directory) { staging ->
+                val localCipherKey = SecretKeySpec(localKey, "AES")
+                val records = DataInputStream(ChunkInput(raw, SecretKeySpec(backupKey, "AES"), "portable-backup-v1"))
+                val entryCount = records.readInt().also { require(it in 0..MAX_ENTRIES) }
+                val referencedAttachments = HashMap<String, Attachment>()
+                val ids = HashSet<String>()
+                repeat(entryCount) {
+                    checkActive()
+                    val bytes = readSized(records, MAX_ENTRY_BYTES)
+                    try {
+                        val entry = parseEntry(JSONObject(String(bytes, Charsets.UTF_8)))
+                        require(ids.add(entry.id)) { "Повторяющийся идентификатор записи" }
+                        entry.attachments.forEach { attachment ->
+                            val previous = referencedAttachments.put(attachment.id, attachment)
+                            require(previous == null || previous == attachment) { "Несовпадающие описания вложения" }
+                        }
+                        require(referencedAttachments.size <= MAX_BACKUP_ATTACHMENTS)
+                        writeAtomic(AtomicFile(File(staging, "${entry.id}.entry")), encryptSmall(bytes, localCipherKey, "entry:${entry.id}"))
+                    } finally { bytes.fill(0) }
+                }
+                val attachmentCount = records.readInt().also { require(it in 0..MAX_BACKUP_ATTACHMENTS) }
+                val attachments = HashMap<String, Attachment>()
+                var totalBytes = 0L
+                repeat(attachmentCount) {
+                    checkActive()
+                    val attachment = parseAttachment(JSONObject(String(readSized(records, MAX_METADATA_BYTES), Charsets.UTF_8)))
+                    require(attachments.put(attachment.id, attachment) == null) { "Повторяющееся вложение" }
+                    val size = records.readLong()
+                    require(size == attachment.size && size in 0..MAX_ATTACHMENT_BYTES)
+                    totalBytes += size
+                    require(totalBytes <= MAX_BACKUP_BYTES) { "Резервная копия превышает 1 ТБ" }
+                    require(staging.usableSpace > size + size / 1000 + 16 * 1024 * 1024) { "Недостаточно места для восстановления вложения" }
+                    val target = AtomicFile(File(staging, "${attachment.id}.blob"))
+                    target.writeChecked { file ->
+                        val encrypted = ChunkOutput(file, localCipherKey, "attachment:${attachment.id}", random)
+                        copyExactly(records, encrypted, size, checkActive)
+                        encrypted.finish()
+                    }
+                }
+                // Reading EOF verifies the final authenticated chunk, so truncation is never accepted.
+                require(records.read() == -1) { "Лишние данные в резервной копии" }
+                referencedAttachments.values.forEach { require(attachments[it.id] == it) { "В резервной копии отсутствует вложение" } }
+                checkActive()
+                val c = makeConfig(localKey, directory, masterPassword, deviceCipher)
+                publishRecovery(c, localKey)
+            }
+        } finally {
+            backupKey.fill(0)
+            localKey.fill(0)
+        }
+    }
+
+    /** Verify the selected backup before publishing the local vault. */
     @Synchronized internal fun restoreBackups(
         archives: List<File>, masterPassword: CharArray, deviceCipher: Cipher, checkActive: () -> Unit = {}
     ) {
         require(!isInitialized && archives.isNotEmpty())
         validateMaster(masterPassword)
+        checkActive()
+        val candidate = archives.singleOrNull()
+        if (candidate != null) {
+            DataInputStream(candidate.inputStream().buffered()).use { input ->
+                val magic = ByteArray(BACKUP_MAGIC.size).also(input::readFully)
+                if (magic.contentEquals(BACKUP_MAGIC)) {
+                    restoreLegacyBackup(input, masterPassword, deviceCipher, checkActive)
+                    return
+                }
+            }
+        }
         val directory = "data-${UUID.randomUUID()}"
-        if (root.mkdirs()) syncDirectory(app.noBackupFilesDir)
-        val staging = File(root, directory).apply { check(mkdirs()) }
+        stageRecovery(directory) { staging ->
+            restoreMonthlyBackups(archives, masterPassword, deviceCipher, checkActive, staging)
+        }
+    }
+
+    private fun restoreMonthlyBackups(
+        archives: List<File>, masterPassword: CharArray, deviceCipher: Cipher, checkActive: () -> Unit, staging: File
+    ) {
         var restoredKey: ByteArray? = null
         var restoredZone: ZoneId? = null
-        var committed = false
         try {
             val months = HashSet<YearMonth>()
             val fingerprints = JSONObject()
@@ -591,23 +674,31 @@ class Vault(context: Context) {
             }
             checkActive()
             val key = checkNotNull(restoredKey)
-            val c = makeConfig(key, directory, masterPassword, deviceCipher)
+            val c = makeConfig(key, staging.name, masterPassword, deviceCipher)
                 .put("backupZone", checkNotNull(restoredZone).id).put("restoredFingerprints", fingerprints)
-            try {
-                writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
-                committed = true
-            } catch (error: PublishedWriteException) {
-                committed = true
-                throw error
-            }
-            lock()
-            config = c
-            dataKey = key.copyOf()
-            clearPinFailures()
+            publishRecovery(c, key)
         } finally {
             restoredKey?.fill(0)
-            if (!committed) staging.deleteRecursively()
         }
+    }
+
+    private fun stageRecovery(directory: String, restore: (File) -> Unit) {
+        if (root.mkdirs()) syncDirectory(app.noBackupFilesDir)
+        val staging = File(root, directory).apply { check(mkdirs()) }
+        try {
+            restore(staging)
+        } finally {
+            // The vault metadata is created last and may already reference staging after a write error.
+            if (!isInitialized) staging.deleteRecursively()
+        }
+    }
+
+    private fun publishRecovery(c: JSONObject, key: ByteArray) {
+        writeAtomic(metadata, c.toString().toByteArray(Charsets.UTF_8))
+        lock()
+        config = c
+        dataKey = key.copyOf()
+        clearPinFailures()
     }
 
     private fun makeConfig(key: ByteArray, directory: String, master: CharArray, deviceCipher: Cipher): JSONObject {
@@ -691,6 +782,9 @@ class Vault(context: Context) {
         private const val MAX_ENTRIES = 100_000
         private const val MAX_ATTACHMENTS = 100
         private const val CHUNK_SIZE = 64 * 1024
+        private const val MAX_BACKUP_ATTACHMENTS = 100_000
+        private const val MAX_BACKUP_BYTES = 1024L * 1024 * 1024 * 1024
+        private val BACKUP_MAGIC = "LFLBACK1".toByteArray(Charsets.US_ASCII)
 
         private fun validatePin(pin: CharArray) = require(pin.size in 4..12 && pin.all { it in '0'..'9' }) { "PIN должен содержать от 4 до 12 цифр" }
         private fun validateMaster(master: CharArray) = require(master.size in 12..1024) { "Мастер-пароль должен содержать от 12 до 1024 символов" }
@@ -740,6 +834,11 @@ class Vault(context: Context) {
             return JournalEntry(j.getString("id"), j.getLong("timestamp"), j.getString("text"), j.optString("transcript"),
                 List(array.length()) { parseAttachment(array.getJSONObject(it)) }).also { validId(it.id) }
         }
+        private fun readSized(input: DataInputStream, limit: Int): ByteArray {
+            val size = input.readInt()
+            require(size in 0..limit)
+            return ByteArray(size).also { input.readFully(it) }
+        }
         private fun copyLimited(
             input: InputStream, output: OutputStream?, limit: Long, checkActive: () -> Unit = {}
         ): Long {
@@ -754,6 +853,22 @@ class Vault(context: Context) {
                     count += n
                     require(count <= limit) { "Файл превышает допустимый размер" }
                     output?.write(buffer, 0, n)
+                }
+            } finally { buffer.fill(0) }
+        }
+        private fun copyExactly(
+            input: InputStream, output: OutputStream, size: Long, checkActive: () -> Unit
+        ) {
+            val buffer = ByteArray(CHUNK_SIZE)
+            var remaining = size
+            try {
+                while (remaining > 0) {
+                    checkActive()
+                    val n = input.read(buffer, 0, min(buffer.size.toLong(), remaining).toInt())
+                    if (n == -1) throw EOFException("Обрезанная резервная копия")
+                    if (n == 0) continue
+                    output.write(buffer, 0, n)
+                    remaining -= n
                 }
             } finally { buffer.fill(0) }
         }

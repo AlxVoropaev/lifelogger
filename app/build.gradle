@@ -14,8 +14,8 @@ android {
         testInstrumentationRunner 'com.lifelogger.app.VaultSmokeTest'
         minSdk 31
         targetSdk 35
-        versionCode providers.gradleProperty('versionCode').getOrElse('1000000').toInteger()
-        versionName providers.gradleProperty('versionName').getOrElse('1.0.0')
+        versionCode providers.gradleProperty('versionCode').getOrElse('1001000').toInteger()
+        versionName providers.gradleProperty('versionName').getOrElse('1.1.0')
         buildConfigField 'String', 'GITHUB_REPOSITORY', '"AlxVoropaev/lifelogger"'
     }
 

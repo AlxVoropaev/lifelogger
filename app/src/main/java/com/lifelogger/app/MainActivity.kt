@@ -1289,15 +1289,15 @@ class MainActivity : Activity() {
         layout(Screen.RESTORE)
         addBar("Первый запуск", ::closeRestore)
         add(display("Восстановить дневник", 32), 12)
-        add(text("Выберите ZIP-архивы нужных месяцев. Дневник откроется после проверки всех выбранных архивов.", 16, mutedColor), 16)
+        add(text("Выберите ZIP-архивы нужных месяцев или один файл .lifelog. Дневник откроется после проверки копии.", 16, mutedColor), 16)
         if (files.isEmpty()) {
-            addFooter(button("Выбрать ZIP-архивы", true) { launchPicker(RESTORE, "application/zip") })
+            addFooter(button("Выбрать копии", true) { launchPicker(RESTORE, "application/zip") })
             return
         }
-        add(info("Выбрано ZIP-архивов", files.size.toString()), 16)
+        add(info("Выбрано файлов", files.size.toString()), 16)
         val field = field("", secret = true)
         addPasswordField(content, "Мастер-пароль", field)
-        if (failed) add(info("Копия не открылась", "Проверьте мастер-пароль и выберите по одному архиву каждого месяца.", error = true), 12)
+        if (failed) add(info("Копия не открылась", "Проверьте мастер-пароль и выберите по одному ZIP-архиву каждого месяца или один файл .lifelog.", error = true), 12)
         val actions = column()
         actions.addView(button("Проверить и восстановить", true) {
             if (field.length() == 0) {
@@ -1312,7 +1312,7 @@ class MainActivity : Activity() {
                 files.forEach { it.delete() }
             }
         })
-        actions.addView(button("Выбрать другие архивы") { launchPicker(RESTORE, "application/zip") },
+        actions.addView(button("Выбрать другие файлы") { launchPicker(RESTORE, "application/zip") },
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         addFooter(actions)
     }
@@ -1415,7 +1415,7 @@ class MainActivity : Activity() {
                 throw error
             }
         }, onStale = { files -> files.forEach { it.delete() } }, onFailure = {
-            message("Не удалось прочитать выбранные ZIP-архивы.")
+            message("Не удалось прочитать выбранные файлы.")
         }) { showRestore(it) }
     }
 
