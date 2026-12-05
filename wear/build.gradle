@@ -1,0 +1,46 @@
+plugins {
+    id 'com.android.application' version '8.11.1'
+    id 'org.jetbrains.kotlin.android' version '2.2.0'
+}
+
+def releaseKeystore = providers.environmentVariable('LIFELOGGER_KEYSTORE').orNull
+
+android {
+    namespace 'com.lifelogger.watch'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.lifelogger.app'
+        minSdk 30
+        targetSdk 35
+        versionCode providers.gradleProperty('versionCode').getOrElse('1004').toInteger()
+        versionName providers.gradleProperty('versionName').getOrElse('0.1.4')
+    }
+
+    signingConfigs {
+        if (releaseKeystore) {
+            release {
+                storeFile file(releaseKeystore)
+                storePassword providers.environmentVariable('LIFELOGGER_STORE_PASSWORD').get()
+                keyAlias providers.environmentVariable('LIFELOGGER_KEY_ALIAS').get()
+                keyPassword providers.environmentVariable('LIFELOGGER_KEY_PASSWORD').get()
+            }
+        }
+    }
+    buildTypes {
+        debug { applicationIdSuffix '.debug' }
+        release {
+            if (releaseKeystore) signingConfig signingConfigs.release
+        }
+    }
+    sourceSets.main.java.srcDir rootProject.file('shared/src/main/kotlin')
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+kotlin { jvmToolchain(17) }
+
+dependencies {
+    implementation 'com.google.android.gms:play-services-wearable:20.0.1'
+}

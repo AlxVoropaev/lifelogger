@@ -1,0 +1,220 @@
+package com.lifelogger.app
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import com.lifelogger.sync.WatchAudioProtocol
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.InputStream
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/** Receives audio while the diary is locked, without persisting plaintext or its vault key. */
+object WatchInbox {
+    const val MAX_AUDIO_BYTES = WatchAudioProtocol.MAX_BYTES
+    private val random = SecureRandom()
+    private val stageLock = Any()
+    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+    private val main = Handler(Looper.getMainLooper())
+    private val magic = "LFLWATCH1".toByteArray(Charsets.US_ASCII)
+
+    data class DrainResult(val imported: Int, val failed: Int)
+
+    fun addListener(listener: () -> Unit) { listeners.add(listener) }
+    fun removeListener(listener: () -> Unit) { listeners.remove(listener) }
+
+    /** Consumes exactly the advertised length, including retries, and leaves [audio] open. */
+    fun stage(context: Context, id: UUID, recordedAtMillis: Long, expectedSize: Long, audio: InputStream) = synchronized(stageLock) {
+        require(recordedAtMillis > 0) { "Некорректное время записи" }
+        require(expectedSize in 1..MAX_AUDIO_BYTES) { "Недопустимый размер записи" }
+        val root = root(context)
+        val target = AtomicFile(File(root, "$id.pending"))
+        if (hasReceipt(root, id) || target.baseFile.exists() ||
+            File(target.baseFile.path + ".bak").exists()) {
+            copyExactly(audio, null, expectedSize)
+            notifyListeners()
+            return@synchronized
+        }
+        val keyBytes = ByteArray(32).also(random::nextBytes)
+        val output = target.startWrite()
+        try {
+            val key = SecretKeySpec(keyBytes, "AES")
+            val wrapper = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.ENCRYPT_MODE, inboxKey(context))
+                updateAAD(id.toString().toByteArray(Charsets.UTF_8))
+            }
+            val wrapped = wrapper.iv + wrapper.doFinal(keyBytes)
+            val header = DataOutputStream(output)
+            header.write(magic)
+            header.writeInt(wrapped.size)
+            header.write(wrapped)
+            val encrypted = Vault.Companion.ChunkOutput(output, key, "watch-inbox:$id", random)
+            DataOutputStream(encrypted).apply {
+                writeLong(recordedAtMillis)
+                writeLong(expectedSize)
+            }
+            copyExactly(audio, encrypted, expectedSize)
+            encrypted.finish()
+            output.fd.sync()
+            target.finishWrite(output)
+            check(target.baseFile.isFile) { "Не удалось сохранить запись с часов" }
+        } catch (error: Exception) {
+            target.failWrite(output)
+            throw error
+        } finally {
+            keyBytes.fill(0)
+        }
+        notifyListeners()
+    }
+
+    /** Run on the diary's worker while unlocked. A broken recording does not hide other ones. */
+    @Synchronized
+    fun drain(context: Context, vault: Vault): DrainResult {
+        val root = root(context)
+        var imported = 0
+        var failed = 0
+        val ids = root.listFiles().orEmpty()
+            .filter { it.name.endsWith(".pending") || it.name.endsWith(".pending.bak") }
+            .map { it.name.removeSuffix(".bak").removeSuffix(".pending") }.distinct()
+        for (name in ids) {
+            try {
+                val id = UUID.fromString(name)
+                require(id.toString() == name)
+                val pending = AtomicFile(File(root, "$id.pending"))
+                val receipt = AtomicFile(File(root, "$id.done"))
+                if (!hasReceipt(root, id)) {
+                    // Authenticate every byte before changing the diary. Reopen for bounded-memory import.
+                    open(context, id, pending).use { verified ->
+                        val (_, size) = readMetadata(verified)
+                        copyExactly(verified, null, size)
+                        require(verified.read() == -1) { "Лишние данные в записи с часов" }
+                    }
+                    open(context, id, pending).use { input ->
+                        val (timestamp, size) = readMetadata(input)
+                        vault.importWatchRecording(id.toString(), timestamp, input)
+                        // importWatchRecording may already have the entry after a previous crash.
+                        copyExactly(input, null, size - input.bytesRead)
+                        require(input.read() == -1) { "Лишние данные в записи с часов" }
+                    }
+                    val marker = receipt.startWrite()
+                    try {
+                        marker.write(1)
+                        marker.fd.sync()
+                        receipt.finishWrite(marker)
+                        check(hasReceipt(root, id)) { "Не удалось подтвердить импорт записи с часов" }
+                    } catch (error: Exception) {
+                        receipt.failWrite(marker)
+                        throw error
+                    }
+                    imported++
+                }
+                pending.delete()
+            } catch (_: Exception) {
+                failed++
+            }
+        }
+        return DrainResult(imported, failed)
+    }
+
+    private fun root(context: Context) = File(context.noBackupFilesDir, "watch-inbox").apply {
+        check(mkdirs() || isDirectory) { "Не удалось создать папку для записей с часов" }
+    }
+
+    private fun hasReceipt(root: File, id: UUID): Boolean {
+        val receipt = AtomicFile(File(root, "$id.done"))
+        if (!receipt.baseFile.exists() && !File(receipt.baseFile.path + ".bak").exists()) return false
+        receipt.openRead().use {
+            require(it.read() == 1 && it.read() == -1) { "Повреждено подтверждение записи с часов" }
+        }
+        return true
+    }
+
+    private fun notifyListeners() { main.post { listeners.forEach { it() } } }
+
+    private fun inboxKey(context: Context): SecretKey {
+        val alias = "${context.packageName}.watch-inbox.v1"
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(alias, null) as? SecretKey)?.let { return it }
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setKeySize(256)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build())
+        }.generateKey()
+    }
+
+    private class CountedInput(private val source: InputStream) : InputStream() {
+        var bytesRead = 0L
+            private set
+        fun resetCount() { bytesRead = 0 }
+        override fun read(): Int = source.read().also { if (it >= 0) bytesRead++ }
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            source.read(buffer, offset, length).also { if (it > 0) bytesRead += it }
+        override fun close() = source.close()
+    }
+
+    private fun open(context: Context, id: UUID, file: AtomicFile): CountedInput {
+        val raw = file.openRead()
+        try {
+            val header = DataInputStream(raw)
+            val signature = ByteArray(magic.size).also(header::readFully)
+            require(signature.contentEquals(magic)) { "Неизвестный формат записи с часов" }
+            val wrappedSize = header.readInt()
+            require(wrappedSize == 60) { "Повреждён ключ записи с часов" }
+            val wrapped = ByteArray(wrappedSize).also(header::readFully)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(Cipher.DECRYPT_MODE, inboxKey(context), GCMParameterSpec(128, wrapped.copyOfRange(0, 12)))
+                updateAAD(id.toString().toByteArray(Charsets.UTF_8))
+            }
+            val bytes = cipher.doFinal(wrapped, 12, wrapped.size - 12)
+            val key = try { SecretKeySpec(bytes, "AES") } finally { bytes.fill(0) }
+            val chunks = Vault.Companion.ChunkInput(raw, key, "watch-inbox:$id")
+            return CountedInput(object : InputStream() {
+                override fun read(): Int = chunks.read()
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = chunks.read(buffer, offset, length)
+                override fun close() = raw.close()
+            })
+        } catch (error: Exception) {
+            raw.close()
+            throw error
+        }
+    }
+
+    private fun readMetadata(input: CountedInput): Pair<Long, Long> {
+        val data = DataInputStream(input)
+        val timestamp = data.readLong()
+        val size = data.readLong()
+        require(timestamp > 0 && size in 1..MAX_AUDIO_BYTES) { "Повреждено описание записи с часов" }
+        input.resetCount()
+        return timestamp to size
+    }
+
+    private fun copyExactly(input: InputStream, output: java.io.OutputStream?, size: Long) {
+        require(size >= 0)
+        val buffer = ByteArray(64 * 1024)
+        var remaining = size
+        try {
+            while (remaining > 0) {
+                val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                if (count < 0) throw EOFException("Запись с часов передана не полностью")
+                if (count == 0) continue
+                output?.write(buffer, 0, count)
+                remaining -= count
+            }
+        } finally { buffer.fill(0) }
+    }
+}

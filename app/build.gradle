@@ -14,8 +14,8 @@ android {
         testInstrumentationRunner 'com.lifelogger.app.VaultSmokeTest'
         minSdk 31
         targetSdk 35
-        versionCode providers.gradleProperty('versionCode').getOrElse('1002').toInteger()
-        versionName providers.gradleProperty('versionName').getOrElse('0.1.2')
+        versionCode providers.gradleProperty('versionCode').getOrElse('1004').toInteger()
+        versionName providers.gradleProperty('versionName').getOrElse('0.1.4')
         buildConfigField 'String', 'GITHUB_REPOSITORY', '"AlxVoropaev/lifelogger"'
     }
 
@@ -38,6 +38,7 @@ android {
     }
 
     buildFeatures { buildConfig true }
+    sourceSets.main.java.srcDir rootProject.file('shared/src/main/kotlin')
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -46,5 +47,8 @@ android {
 kotlin { jvmToolchain(17) }
 
 dependencies {
+    // CaptureManager loads ContextCompat and ActivityCompat when opening the camera.
+    implementation 'androidx.core:core:1.15.0'
     implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'com.google.android.gms:play-services-wearable:20.0.1'
 }

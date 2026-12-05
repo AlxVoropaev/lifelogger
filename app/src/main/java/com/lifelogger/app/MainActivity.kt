@@ -83,6 +83,11 @@ class MainActivity : Activity() {
     private var lastRecording: File? = null
     private var pendingRetry: Attachment? = null
     private var transcribing = false
+    private var watchInboxPending = false
+    private val watchInboxListener: () -> Unit = {
+        watchInboxPending = true
+        drainWatchInbox()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -96,6 +101,7 @@ class MainActivity : Activity() {
         vault = Vault(applicationContext)
         audio = JournalAudio(applicationContext)
         updater = ReleaseUpdater(this, BuildConfig.GITHUB_REPOSITORY)
+        WatchInbox.addListener(watchInboxListener)
         showGate()
     }
 
@@ -105,6 +111,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(lockWhilePicking)
         resumeDeviceAuth?.invoke()
         updater.resumePendingInstall()
+        drainWatchInbox()
     }
 
     override fun onStop() {
@@ -118,6 +125,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         clearDevicePrompt()
+        WatchInbox.removeListener(watchInboxListener)
         handler.removeCallbacks(lockWhilePicking)
         stopPlayback()
         audio.close()
@@ -295,8 +303,18 @@ class MainActivity : Activity() {
     }
 
     private fun afterUnlock() {
+        watchInboxPending = true
         showFeed()
         if (!BuildConfig.DEBUG && foreground) updater.checkForUpdates()
+    }
+
+    private fun drainWatchInbox() {
+        if (!watchInboxPending || busy || !foreground || screen == Screen.LOCK || isDestroyed) return
+        watchInboxPending = false
+        work({ WatchInbox.drain(applicationContext, vault) }) { result ->
+            if (result.failed > 0) message("Не удалось прочитать некоторые записи с часов. Они сохранены для повторной попытки.")
+            if (result.imported > 0 && screen == Screen.FEED) showFeed()
+        }
     }
 
     private fun showFeed() {
@@ -864,6 +882,7 @@ class MainActivity : Activity() {
                     onFailure()
                     message(it.message?.take(180) ?: "Не удалось выполнить операцию.")
                 }
+                drainWatchInbox()
             }
         }
     }

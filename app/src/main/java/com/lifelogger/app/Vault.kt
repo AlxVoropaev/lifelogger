@@ -212,6 +212,20 @@ class Vault(context: Context) {
         } finally { plain.fill(0) }
     }
 
+    /** A stable watch ID makes a retry after an interrupted inbox import harmless. */
+    @Synchronized fun importWatchRecording(id: String, timestamp: Long, audio: InputStream) {
+        validId(id)
+        val target = AtomicFile(File(dataDirectory(), "$id.entry"))
+        if (target.baseFile.exists() || File(target.baseFile.path + ".bak").exists()) {
+            val plain = decryptSmall(readAtomic(target, MAX_ENTRY_BYTES + 128), currentKey(), "entry:$id")
+            try { require(parseEntry(JSONObject(String(plain, Charsets.UTF_8))).id == id) }
+            finally { plain.fill(0) }
+            return
+        }
+        val attachment = addAttachment(audio, "Запись с часов.m4a", "audio/mp4")
+        saveEntry(JournalEntry(id = id, timestamp = timestamp, attachments = listOf(attachment)))
+    }
+
     @Synchronized fun deleteEntry(id: String) {
         validId(id)
         // Keep attachment blobs: another entry may reference them; backups include only live references.
@@ -575,7 +589,7 @@ class Vault(context: Context) {
                 updateAAD(("$scope:$index:${if (final) 1 else 0}").toByteArray(Charsets.UTF_8))
             }
         }
-        private class ChunkOutput(out: OutputStream, private val key: SecretKey, private val scope: String, random: SecureRandom) : OutputStream() {
+        internal class ChunkOutput(out: OutputStream, private val key: SecretKey, private val scope: String, random: SecureRandom) : OutputStream() {
             private val target = DataOutputStream(out)
             private val prefix = ByteArray(12).also { random.nextBytes(it); target.write(it) }
             private val encryptionKey = streamKey(key, prefix, scope)
@@ -602,7 +616,7 @@ class Vault(context: Context) {
             }
             fun finish() { check(!finished); if (used > 0) frame(false); frame(true); finished = true; target.flush() }
         }
-        private class ChunkInput(input: InputStream, private val key: SecretKey, private val scope: String) : InputStream() {
+        internal class ChunkInput(input: InputStream, private val key: SecretKey, private val scope: String) : InputStream() {
             private val source = DataInputStream(input)
             private val prefix = ByteArray(12).also { source.readFully(it) }
             private val encryptionKey = streamKey(key, prefix, scope)

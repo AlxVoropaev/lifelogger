@@ -31,11 +31,17 @@ jobs:
       - name: Install Android SDK packages
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
       - name: Build, lint, and test
-        run: ./gradlew --no-daemon :app:assembleDebug :app:lintDebug :app:testDebugUnitTest
+        run: ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug :app:testDebugUnitTest :wear:assembleDebug :wear:lintDebug
       - uses: actions/upload-artifact@v4
         with:
           name: lifelogger-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lifelogger-watch-debug
+          path: wear/build/outputs/apk/debug/wear-debug.apk
           if-no-files-found: error
           retention-days: 7
 
@@ -93,15 +99,27 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           printf 'LIFELOGGER_KEYSTORE=%s\n' "$keystore" >> "$GITHUB_ENV"
       - name: Build signed release
-        run: ./gradlew --no-daemon :app:assembleRelease -PversionCode="$RELEASE_VERSION_CODE" -PversionName="$RELEASE_VERSION_NAME"
+        run: ./gradlew --no-daemon :app:assembleRelease :wear:assembleRelease -PversionCode="$RELEASE_VERSION_CODE" -PversionName="$RELEASE_VERSION_NAME"
       - name: Verify and package APK
         shell: bash
         run: |
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+          build_tools="$ANDROID_HOME/build-tools/35.0.0"
+          phone=app/build/outputs/apk/release/app-release.apk
+          watch=wear/build/outputs/apk/release/wear-release.apk
+          for apk in "$phone" "$watch"; do
+            package_info=$("$build_tools/aapt2" dump badging "$apk" | sed -n '/^package: /p')
+            expected="package: name='com.lifelogger.app' versionCode='$RELEASE_VERSION_CODE' versionName='$RELEASE_VERSION_NAME'"
+            [[ "$package_info" == "$expected "* ]] || { echo "Unexpected package or version in $apk: $package_info"; exit 1; }
+            "$build_tools/apksigner" verify --print-certs "$apk" > "$apk.certs"
+            sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' "$apk.certs" > "$apk.sha256cert"
+            test -s "$apk.sha256cert"
+          done
+          diff -u "$phone.sha256cert" "$watch.sha256cert"
           mkdir -p release
-          cp app/build/outputs/apk/release/app-release.apk release/lifelogger.apk
+          cp "$phone" release/lifelogger.apk
+          cp "$watch" release/lifelogger-watch.apk
           cd release
-          sha256sum lifelogger.apk > SHA256SUMS
+          sha256sum lifelogger.apk lifelogger-watch.apk > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: lifelogger-${{ github.ref_name }}
@@ -113,7 +131,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
-          gh release create "$RELEASE_TAG" release/lifelogger.apk release/SHA256SUMS --verify-tag --draft --title "LifeLogger $RELEASE_TAG" --generate-notes
+          if state=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$state" != true ]]; then
+              echo "Release $RELEASE_TAG is already published."
+              exit 0
+            fi
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "LifeLogger $RELEASE_TAG" --generate-notes
+          fi
+          gh release upload "$RELEASE_TAG" release/lifelogger.apk release/lifelogger-watch.apk release/SHA256SUMS --clobber
           gh release edit "$RELEASE_TAG" --draft=false --latest
       - name: Remove signing key
         if: always()

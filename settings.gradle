@@ -6,4 +6,4 @@ dependencyResolutionManagement {
     repositories { google(); mavenCentral() }
 }
 rootProject.name = 'Lifelogger'
-include ':app'
+include ':app', ':wear'

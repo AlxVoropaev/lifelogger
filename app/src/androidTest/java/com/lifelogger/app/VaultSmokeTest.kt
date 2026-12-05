@@ -6,7 +6,10 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Bundle
+import com.lifelogger.sync.WatchAudioProtocol
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
@@ -24,7 +27,7 @@ class VaultSmokeTest : Instrumentation() {
         val result = runCatching { checkRecovery() }
         val report = Bundle().apply {
             putString("stream", result.exceptionOrNull()?.stackTraceToString()
-                ?: "Vault smoke passed: master recovery, attachment recovery, tampering, truncation and record isolation.\n")
+                ?: "Vault smoke passed: master recovery, attachment recovery, tampering, truncation, record isolation and encrypted watch inbox.\n")
         }
         finish(if (result.isSuccess) Activity.RESULT_OK else Activity.RESULT_CANCELED, report)
     }
@@ -37,12 +40,13 @@ class VaultSmokeTest : Instrumentation() {
         val testKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
         // The backup scenarios run without a system dialog. The real Keystore is checked separately below.
         fun binding() = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, testKey) }
-        fun vault(name: String): Vault = Vault(object : ContextWrapper(targetContext) {
+        fun context(name: String): Context = object : ContextWrapper(targetContext) {
             override fun getApplicationContext(): Context = this
             override fun getPackageName(): String = alias
             override fun getCacheDir(): File = File(base, "$name-cache").apply { mkdirs() }
             override fun getNoBackupFilesDir(): File = File(base, "$name-data").apply { mkdirs() }
-        })
+        }
+        fun vault(name: String): Vault = Vault(context(name))
         try {
             val original = vault("original")
             val restored = vault("restored")
@@ -83,12 +87,66 @@ class VaultSmokeTest : Instrumentation() {
             damaged.writeBytes(byteArrayOf(0))
             check(restored.readEntries() == VaultReadResult(listOf(second), 1))
             check(runCatching { restored.exportBackup(ByteArrayOutputStream()) }.isFailure)
+            val watchContext = context("watch")
+            val watchVault = Vault(watchContext)
+            watchVault.setup(master, binding())
+            watchVault.lock()
+            val recordingId = UUID.randomUUID()
+            val recordingTime = 1_800_000_000_000L
+            val payload = audio + byteArrayOf(99)
+            val incoming = payload.inputStream()
+            WatchInbox.stage(watchContext, recordingId, recordingTime, audio.size.toLong(), incoming)
+            check(incoming.read() == 99) { "Watch inbox consumed bytes beyond the recording" }
+            val pending = File(watchContext.noBackupFilesDir, "watch-inbox/$recordingId.pending")
+            check(!pending.readBytes().toString(Charsets.ISO_8859_1)
+                .contains(audio.copyOfRange(0, 256).toString(Charsets.ISO_8859_1)))
+            val truncatedId = UUID.randomUUID()
+            check(runCatching {
+                WatchInbox.stage(watchContext, truncatedId, recordingTime, audio.size.toLong(), audio.copyOf(100).inputStream())
+            }.isFailure)
+            check(!File(pending.parentFile, "$truncatedId.pending").exists())
+            val framed = ByteArrayOutputStream().also { bytes ->
+                val header = WatchAudioProtocol.Header(truncatedId, recordingTime, audio.size.toLong())
+                WatchAudioProtocol.write(DataOutputStream(bytes), header, audio.inputStream())
+            }.toByteArray()
+            val cutChannel = DataInputStream(framed.copyOf(framed.size - 1).inputStream())
+            val cutHeader = WatchAudioProtocol.readHeader(cutChannel)
+            check(runCatching {
+                WatchInbox.stage(
+                    watchContext, cutHeader.id, cutHeader.recordedAt, cutHeader.size,
+                    WatchAudioProtocol.payload(cutChannel, cutHeader.size)
+                )
+            }.isFailure)
+            check(!File(pending.parentFile, "$truncatedId.pending").exists())
+            watchVault.unlockWithMaster(master)
+            check(WatchInbox.drain(watchContext, watchVault) == WatchInbox.DrainResult(1, 0))
+            val received = watchVault.entries().single()
+            check(received.id == recordingId.toString() && received.timestamp == recordingTime)
+            check(watchVault.attachmentToCache(received.attachments.single()).readBytes().contentEquals(audio))
+            watchVault.deleteEntry(received.id)
+            val duplicate = payload.inputStream()
+            WatchInbox.stage(watchContext, recordingId, recordingTime, audio.size.toLong(), duplicate)
+            check(duplicate.read() == 99)
+            check(WatchInbox.drain(watchContext, watchVault) == WatchInbox.DrainResult(0, 0))
+            check(watchVault.entries().isEmpty()) { "A retried watch transfer resurrected a deleted entry" }
+            val damagedId = UUID.randomUUID()
+            val intactId = UUID.randomUUID()
+            WatchInbox.stage(watchContext, damagedId, recordingTime, audio.size.toLong(), audio.inputStream())
+            WatchInbox.stage(watchContext, intactId, recordingTime, audio.size.toLong(), audio.inputStream())
+            File(pending.parentFile, "$damagedId.pending").writeBytes(byteArrayOf(0))
+            check(WatchInbox.drain(watchContext, watchVault) == WatchInbox.DrainResult(1, 1))
+            check(watchVault.entries().single().id == intactId.toString())
+            watchVault.lock()
             restored.lock()
             original.lock()
         } finally {
             master.fill('\u0000')
             base.deleteRecursively()
-            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry("$alias.vault.system.v1")
+            KeyStore.getInstance("AndroidKeyStore").apply {
+                load(null)
+                deleteEntry("$alias.vault.system.v1")
+                deleteEntry("$alias.watch-inbox.v1")
+            }
         }
     }
 }
